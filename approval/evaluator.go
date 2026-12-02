@@ -5,9 +5,147 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
+
+var fieldNamePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,49}$`)
+
+func ValidateFormSchema(fields []Field) error {
+	if len(fields) > 50 {
+		return fmt.Errorf("%w: form has too many fields", ErrInvalid)
+	}
+	seen := map[string]bool{}
+	for _, f := range fields {
+		if !fieldNamePattern.MatchString(f.Name) || seen[f.Name] || strings.TrimSpace(f.Label) == "" || len([]rune(f.Label)) > 100 {
+			return fmt.Errorf("%w: invalid or duplicate form field", ErrInvalid)
+		}
+		seen[f.Name] = true
+		switch f.Type {
+		case "string", "textarea", "number", "boolean", "date":
+			if len(f.Options) > 0 || f.MaxFiles != 0 || f.MaxSizeMB != 0 {
+				return fmt.Errorf("%w: field %q has invalid options", ErrInvalid, f.Name)
+			}
+		case "select":
+			if len(f.Options) == 0 || len(f.Options) > 50 || f.MaxFiles != 0 || f.MaxSizeMB != 0 {
+				return fmt.Errorf("%w: invalid options for %q", ErrInvalid, f.Name)
+			}
+			options := map[string]bool{}
+			for _, option := range f.Options {
+				if strings.TrimSpace(option) == "" || len([]rune(option)) > 100 || options[option] {
+					return fmt.Errorf("%w: duplicate or empty option", ErrInvalid)
+				}
+				options[option] = true
+			}
+		case "attachment":
+			if f.MaxFiles < 1 || f.MaxFiles > 10 || f.MaxSizeMB < 1 || f.MaxSizeMB > 10 || len(f.Options) > 0 {
+				return fmt.Errorf("%w: invalid attachment limits", ErrInvalid)
+			}
+		default:
+			return fmt.Errorf("%w: unsupported field type %q", ErrInvalid, f.Type)
+		}
+	}
+	return nil
+}
+
+func attachmentIDs(v any) ([]string, bool) {
+	switch a := v.(type) {
+	case []string:
+		return a, true
+	case []any:
+		out := make([]string, 0, len(a))
+		for _, item := range a {
+			id, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, id)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func validFieldValue(f Field, v any) bool {
+	switch f.Type {
+	case "number":
+		_, ok := number(v)
+		return ok
+	case "string", "textarea":
+		_, ok := v.(string)
+		return ok
+	case "date":
+		s, ok := v.(string)
+		if !ok {
+			return false
+		}
+		tm, err := time.Parse("2006-01-02", s)
+		return err == nil && tm.Format("2006-01-02") == s
+	case "select":
+		s, ok := v.(string)
+		if !ok {
+			return false
+		}
+		for _, option := range f.Options {
+			if s == option {
+				return true
+			}
+		}
+		return false
+	case "boolean":
+		_, ok := v.(bool)
+		return ok
+	case "attachment":
+		ids, ok := attachmentIDs(v)
+		if !ok || len(ids) > f.MaxFiles {
+			return false
+		}
+		for _, id := range ids {
+			if len(id) != 43 {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidateFormData(fields []Field, form map[string]any) error {
+	if form == nil {
+		return fmt.Errorf("%w: form_data required", ErrInvalid)
+	}
+	allowed := map[string]Field{}
+	for _, f := range fields {
+		allowed[f.Name] = f
+		v, present := form[f.Name]
+		missing := !present || v == nil
+		if !missing {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+				missing = true
+			}
+			if f.Type == "attachment" {
+				ids, ok := attachmentIDs(v)
+				missing = ok && len(ids) == 0
+			}
+		}
+		if f.Required && missing {
+			return fmt.Errorf("%w: %s is required", ErrInvalid, f.Label)
+		}
+		if !missing && !validFieldValue(f, v) {
+			return fmt.Errorf("%w: invalid form_data field %q", ErrInvalid, f.Name)
+		}
+	}
+	for name := range form {
+		if _, ok := allowed[name]; !ok {
+			return fmt.Errorf("%w: unknown form_data field %q", ErrInvalid, name)
+		}
+	}
+	return nil
+}
 
 func number(v any) (float64, bool) {
 	switch n := v.(type) {
@@ -150,6 +288,9 @@ func ValidateNodes(nodes []Node, fields []Field) error {
 			if !ok {
 				return fmt.Errorf("%w: field %q is not registered", ErrInvalid, c.Field)
 			}
+			if f.Type == "attachment" {
+				return fmt.Errorf("%w: attachment fields cannot be conditions", ErrInvalid)
+			}
 			switch c.Op {
 			case "==", "!=", "in":
 			case ">", ">=", "<", "<=":
@@ -165,11 +306,11 @@ func ValidateNodes(nodes []Node, fields []Field) error {
 					return fmt.Errorf("%w: in requires values", ErrInvalid)
 				}
 				for _, v := range a {
-					if !validFieldValue(f.Type, v) {
+					if !validConditionValue(f, v) {
 						return fmt.Errorf("%w: invalid condition value", ErrInvalid)
 					}
 				}
-			} else if !validFieldValue(f.Type, c.Value) {
+			} else if !validConditionValue(f, c.Value) {
 				return fmt.Errorf("%w: invalid condition value", ErrInvalid)
 			}
 		}
@@ -177,33 +318,20 @@ func ValidateNodes(nodes []Node, fields []Field) error {
 	return nil
 }
 
-func validFieldValue(t string, v any) bool {
-	switch t {
-	case "number":
-		_, ok := number(v)
-		return ok
-	case "string":
+func validConditionValue(f Field, v any) bool {
+	if f.Type == "select" {
 		_, ok := v.(string)
 		return ok
-	case "boolean":
-		_, ok := v.(bool)
-		return ok
-	default:
-		return false
 	}
+	return validFieldValue(f, v)
 }
 
 func Evaluate(ctx context.Context, nodes []Node, form map[string]any, fields []Field, roles RoleResolver) ([]SnapshotNode, error) {
 	if err := ValidateNodes(nodes, fields); err != nil {
 		return nil, err
 	}
-	if form == nil {
-		return nil, fmt.Errorf("%w: form_data required", ErrInvalid)
-	}
-	for _, f := range fields {
-		if value, present := form[f.Name]; present && value != nil && !validFieldValue(f.Type, value) {
-			return nil, fmt.Errorf("%w: invalid form_data field %q", ErrInvalid, f.Name)
-		}
+	if err := ValidateFormData(fields, form); err != nil {
+		return nil, err
 	}
 	result := make([]SnapshotNode, 0, len(nodes))
 	for _, n := range nodes {

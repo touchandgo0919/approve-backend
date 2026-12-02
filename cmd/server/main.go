@@ -56,6 +56,23 @@ func main() {
 		}
 	}
 	svc := &approval.Service{Repo: &approval.Repository{DB: db}, Fields: fields, Roles: roles, PublicBaseURL: os.Getenv("PUBLIC_BASE_URL")}
+	go func() {
+		purge := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if count, err := svc.Repo.PurgeExpiredAttachments(ctx); err != nil {
+				log.Printf("attachment cleanup failed: %v", err)
+			} else if count > 0 {
+				log.Printf("removed %d expired unbound attachments", count)
+			}
+		}
+		purge()
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			purge()
+		}
+	}()
 	server := &approval.Server{Service: svc, Auth: approval.HMACAuth{Secret: []byte(secret)}}
 	if raw := os.Getenv("APP_DEMO_PASSWORD_SHA256"); raw != "" {
 		server.DemoPasswordHash, err = hex.DecodeString(raw)

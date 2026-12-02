@@ -4,7 +4,7 @@ Go + PostgreSQL 通用审批 API。基于线性步骤、节点条件跳过和发
 
 ## 启动
 
-在 PostgreSQL 执行 [`migrations/001_approval.sql`](migrations/001_approval.sql)，然后设置环境变量并启动：
+在 PostgreSQL 依次执行 [`migrations/001_approval.sql`](migrations/001_approval.sql) 和 [`migrations/002_form_design.sql`](migrations/002_form_design.sql)，然后设置环境变量并启动。已有数据库只执行尚未应用的 `002_form_design.sql`：
 
 ```sh
 export DATABASE_URL='postgres://user:password@localhost:5432/app?sslmode=disable'
@@ -24,13 +24,13 @@ go run ./cmd/server
 | `APP_DEMO_PASSWORD_SHA256` | 可选；启用独立测试管理员登录时填写随机密码的 SHA-256 十六进制摘要 |
 | `APP_COOKIE_SECURE` | 测试登录 Cookie 是否仅走 HTTPS，默认 `true`；本地 HTTP 开发可设为 `false` |
 
-`APP_ROLES_JSON` 示例：`{"dept_manager":[{"id":1001,"name":"张主管"}]}`。`APP_FIELDS_JSON` 示例：`{"EXPENSE":[{"name":"amount","label":"金额","type":"number"}]}`，字段类型支持 `number`、`string`、`boolean`。生产系统可替换 `RoleResolver`、`FieldRegistry`，从已有的用户和业务服务读取。
+`APP_ROLES_JSON` 示例：`{"dept_manager":[{"id":1001,"name":"张主管"}]}`。新模板的字段定义保存在 `form_schema`，管理端可直接编辑；`APP_FIELDS_JSON` 只为未配置表单的旧模板提供字段兼容。生产系统可替换 `RoleResolver`、`FieldRegistry`，从已有的用户和业务服务读取。
 
 ## 鉴权和快捷链接
 
 除 `GET /api/approval/quick/:token` 及携带 `action_token` 的同意/驳回外，接口要求 Bearer 身份。示例 `HMACAuth` 接受 HS256 JWT，包含数字字符串 `sub`、Unix 秒时间戳 `exp`；模板管理需要 `admin:true`。可替换 `Authenticator` 接入主系统现有 session/JWT。发起人 ID 由服务端登录态取得，不接受请求体指定。
 
-每个待办使用密码学随机令牌。数据库 `action_token` 列仅保存 SHA-256 摘要；令牌有效期 48 小时，刷新后旧令牌立即失效，处理、跳过或撤回后令牌作废。生产环境必须使用 HTTPS。`form_data` 是会展示给链接持有者的表单摘要，勿传原始敏感数据。
+每个待办使用密码学随机令牌。数据库 `action_token` 列仅保存 SHA-256 摘要；令牌有效期 48 小时，刷新后旧令牌立即失效，处理、跳过或撤回后令牌作废。生产环境必须使用 HTTPS。`form_data` 及已绑定附件可由链接持有者查看，配置表单时请考虑审批人的数据访问范围。
 
 独立测试部署可设置 `APP_DEMO_PASSWORD_SHA256`，启用 `POST /api/approval/session`。提交原始测试密码后，API 签发 8 小时有效的 HttpOnly、SameSite=Lax Cookie，身份是管理员 ID 1；`GET /session` 读取当前身份，`DELETE /session` 退出。此模式只应配合高熵随机密码用于独立测试，正式接入业务时应移除该环境变量并改用主系统的 `Authenticator`。Oracle AMD-2 的部署文件见 [`deploy/`](deploy/README.md)。
 
@@ -38,11 +38,15 @@ go run ./cmd/server
 
 | 方法与路径 | 用途 |
 | --- | --- |
-| `GET /api/approval/fields?biz_type=EXPENSE` | 条件字段白名单 |
+| `GET /api/approval/forms`、`/form?biz_type=EXPENSE` | 当前启用模板的表单定义 |
+| `GET /api/approval/fields?biz_type=EXPENSE` | 当前模板字段列表，兼容旧接入 |
 | `POST /api/approval/preview` | 不落库预览实际节点和审批人 |
 | `GET/POST /api/approval/templates` | 列表、创建模板（管理员） |
 | `PUT/DELETE /api/approval/templates/:id` | 修改、停用模板（管理员；停用保留已有实例） |
 | `POST /api/approval/start` | 创建审批实例与首节点待办 |
+| `POST /api/approval/attachments` | 登录用户上传附件（multipart 字段 `file`） |
+| `DELETE /api/approval/attachments/:id` | 上传者删除尚未提交的附件 |
+| `GET /api/approval/attachments/:id` | 下载已绑定附件；快捷页在 `X-Approval-Token` 请求头传审批令牌 |
 | `POST /api/approval/approve`、`/reject` | 同意、驳回；登录态或快捷令牌 |
 | `POST /api/approval/cancel` | 发起人撤回待审批实例 |
 | `POST /api/approval/tasks/:id/refresh-token` | 发起人刷新链接以复制、催办 |
@@ -58,10 +62,20 @@ go run ./cmd/server
 [{"step":1,"name":"主管审批","type":"OR","approver_type":"ROLE","targets":["dept_manager"],"condition_logic":"AND","conditions":[]},{"step":2,"name":"财务终审","type":"AND","approver_type":"USER","targets":[1001,1002],"condition_logic":"AND","conditions":[{"field":"amount","op":">=","value":5000}]}]
 ```
 
+模板的 `form_schema` 是字段数组，支持 `string`、`textarea`、`number`、`select`、`date`、`boolean`、`attachment`。每个字段有稳定的 `name`、显示用 `label` 与 `required`；下拉字段使用 `options`；附件字段使用 `max_files`（1–10）和 `max_size_mb`（1–10）。例如：
+
+```json
+[{"name":"amount","label":"申请金额","type":"number","required":true},{"name":"category","label":"类别","type":"select","required":true,"options":["hardware","travel"]},{"name":"receipt","label":"票据","type":"attachment","required":true,"max_files":3,"max_size_mb":10}]
+```
+
+数字字段可在节点条件中设置 `>= 5000` 等阈值。多个条件由节点的 `condition_logic` 合并；满足条件时进入该节点，否则跳过，后续节点仍按顺序判断。审批发起时会验证必填项、字段类型和附件归属，并把实际节点及表单结构分别写入 `snapshot_nodes`、`snapshot_form_schema`，之后修改模板不会更改历史审批单。
+
+附件单文件最高 10 MB。上传后 24 小时内须随审批单提交；未提交附件会由服务每 6 小时清理。附件字节保存在独立的 `approval_attachments` 表中，下载需要申请人、相关审批人、管理员身份或当前有效的快捷审批令牌；网页下载时令牌只放请求头，不进入 URL。
+
 `POST /api/approval/start` 请求体：
 
 ```json
-{"biz_type":"EXPENSE","biz_id":42,"title":"设备报销","form_data":{"amount":6200,"category":"hardware"}}
+{"template_id":1,"biz_type":"EXPENSE","biz_id":42,"title":"设备报销","form_data":{"amount":6200,"category":"hardware","receipt":["<上传接口返回的附件ID>"]}}
 ```
 
 条件支持 `==`、`!=`、`>`、`>=`、`<`、`<=`、`in`。数值统一比较为 `float64`。同一业务类型按启用模板的优先级降序、ID 升序匹配；条件不满足的节点不进入快照。全部跳过时实例直接通过。或签一人通过即跳过同节点其他待办；会签需全员通过；驳回立即结束。
@@ -76,4 +90,4 @@ go vet ./...
 TEST_DATABASE_URL='postgres://user:password@localhost:5432/testdb?sslmode=disable' go test -run TestPostgresFlow -v ./approval
 ```
 
-集成测试使用独立 schema，测试结束后删除该 schema。覆盖 SQL 迁移、或签、会签、驳回、撤回、条件跳过、自动通过、令牌刷新和待办查询。
+集成测试使用独立 schema，测试结束后删除该 schema。覆盖两次 SQL 迁移、或签、会签、条件阈值、必填校验、附件上传与访问控制、表单快照、驳回、撤回、令牌刷新和待办查询。

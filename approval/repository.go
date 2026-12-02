@@ -17,16 +17,19 @@ type queryer interface {
 
 func decodeTemplate(row *sql.Row) (Template, error) {
 	var t Template
-	var raw []byte
-	err := row.Scan(&t.ID, &t.Name, &t.BizType, &t.Priority, &raw, &t.IsActive, &t.CreatedAt, &t.UpdatedAt)
+	var raw, form []byte
+	err := row.Scan(&t.ID, &t.Name, &t.BizType, &t.Priority, &raw, &form, &t.IsActive, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return t, err
 	}
-	err = json.Unmarshal(raw, &t.Nodes)
+	if err = json.Unmarshal(raw, &t.Nodes); err != nil {
+		return t, err
+	}
+	err = json.Unmarshal(form, &t.FormSchema)
 	return t, err
 }
 
-const templateCols = "id,name,biz_type,priority,nodes,is_active,created_at,updated_at"
+const templateCols = "id,name,biz_type,priority,nodes,form_schema,is_active,created_at,updated_at"
 
 func (r *Repository) MatchTemplate(ctx context.Context, q queryer, biz string) (Template, error) {
 	return decodeTemplate(q.QueryRowContext(ctx, "SELECT "+templateCols+" FROM approval_templates WHERE biz_type=$1 AND is_active ORDER BY priority DESC,id ASC LIMIT 1", biz))
@@ -40,11 +43,14 @@ func (r *Repository) ListTemplates(ctx context.Context) ([]Template, error) {
 	out := []Template{}
 	for rows.Next() {
 		var t Template
-		var raw []byte
-		if err = rows.Scan(&t.ID, &t.Name, &t.BizType, &t.Priority, &raw, &t.IsActive, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		var raw, form []byte
+		if err = rows.Scan(&t.ID, &t.Name, &t.BizType, &t.Priority, &raw, &form, &t.IsActive, &t.CreatedAt, &t.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal(raw, &t.Nodes); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(form, &t.FormSchema); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -52,18 +58,51 @@ func (r *Repository) ListTemplates(ctx context.Context) ([]Template, error) {
 	return out, rows.Err()
 }
 func (r *Repository) SaveTemplate(ctx context.Context, t Template) (Template, error) {
+	if t.FormSchema == nil {
+		t.FormSchema = []Field{}
+	}
 	raw, err := json.Marshal(t.Nodes)
 	if err != nil {
 		return t, err
 	}
-	if t.ID == 0 {
-		return decodeTemplate(r.DB.QueryRowContext(ctx, "INSERT INTO approval_templates(name,biz_type,priority,nodes,is_active) VALUES($1,$2,$3,$4,$5) RETURNING "+templateCols, t.Name, t.BizType, t.Priority, raw, t.IsActive))
+	form, err := json.Marshal(t.FormSchema)
+	if err != nil {
+		return t, err
 	}
-	out, err := decodeTemplate(r.DB.QueryRowContext(ctx, "UPDATE approval_templates SET name=$2,biz_type=$3,priority=$4,nodes=$5,is_active=$6,updated_at=now() WHERE id=$1 RETURNING "+templateCols, t.ID, t.Name, t.BizType, t.Priority, raw, t.IsActive))
+	if t.ID == 0 {
+		return decodeTemplate(r.DB.QueryRowContext(ctx, "INSERT INTO approval_templates(name,biz_type,priority,nodes,form_schema,is_active) VALUES($1,$2,$3,$4,$5,$6) RETURNING "+templateCols, t.Name, t.BizType, t.Priority, raw, form, t.IsActive))
+	}
+	out, err := decodeTemplate(r.DB.QueryRowContext(ctx, "UPDATE approval_templates SET name=$2,biz_type=$3,priority=$4,nodes=$5,form_schema=$6,is_active=$7,updated_at=now() WHERE id=$1 RETURNING "+templateCols, t.ID, t.Name, t.BizType, t.Priority, raw, form, t.IsActive))
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, ErrNotFound
 	}
 	return out, err
+}
+
+func (r *Repository) ListActiveForms(ctx context.Context) ([]Template, error) {
+	rows, err := r.DB.QueryContext(ctx, "SELECT "+templateCols+" FROM approval_templates WHERE is_active ORDER BY biz_type,priority DESC,id ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Template{}
+	seen := map[string]bool{}
+	for rows.Next() {
+		var t Template
+		var nodes, form []byte
+		if err = rows.Scan(&t.ID, &t.Name, &t.BizType, &t.Priority, &nodes, &form, &t.IsActive, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if seen[t.BizType] {
+			continue
+		}
+		if err = json.Unmarshal(form, &t.FormSchema); err != nil {
+			return nil, err
+		}
+		seen[t.BizType] = true
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }
 func (r *Repository) DeactivateTemplate(ctx context.Context, id int64) error {
 	result, err := r.DB.ExecContext(ctx, "UPDATE approval_templates SET is_active=false,updated_at=now() WHERE id=$1", id)
@@ -80,22 +119,28 @@ func (r *Repository) DeactivateTemplate(ctx context.Context, id int64) error {
 	return nil
 }
 
-const instanceCols = "id,template_id,biz_type,biz_id,title,applicant_id,form_data,snapshot_nodes,current_step,status,created_at,updated_at"
+const instanceCols = "id,template_id,biz_type,biz_id,title,applicant_id,form_data,snapshot_nodes,snapshot_form_schema,current_step,status,created_at,updated_at"
 
 func scanInstance(row *sql.Row) (Instance, error) {
 	var x Instance
-	var form, nodes []byte
-	err := row.Scan(&x.ID, &x.TemplateID, &x.BizType, &x.BizID, &x.Title, &x.ApplicantID, &form, &nodes, &x.CurrentStep, &x.Status, &x.CreatedAt, &x.UpdatedAt)
+	var form, nodes, schema []byte
+	err := row.Scan(&x.ID, &x.TemplateID, &x.BizType, &x.BizID, &x.Title, &x.ApplicantID, &form, &nodes, &schema, &x.CurrentStep, &x.Status, &x.CreatedAt, &x.UpdatedAt)
 	if err != nil {
 		return x, err
 	}
 	if err = json.Unmarshal(form, &x.FormData); err != nil {
 		return x, err
 	}
-	err = json.Unmarshal(nodes, &x.SnapshotNodes)
+	if err = json.Unmarshal(nodes, &x.SnapshotNodes); err != nil {
+		return x, err
+	}
+	err = json.Unmarshal(schema, &x.SnapshotFormSchema)
 	return x, err
 }
 func (r *Repository) InsertInstance(ctx context.Context, tx *sql.Tx, x Instance) (Instance, error) {
+	if x.SnapshotFormSchema == nil {
+		x.SnapshotFormSchema = []Field{}
+	}
 	form, err := json.Marshal(x.FormData)
 	if err != nil {
 		return x, err
@@ -104,7 +149,11 @@ func (r *Repository) InsertInstance(ctx context.Context, tx *sql.Tx, x Instance)
 	if err != nil {
 		return x, err
 	}
-	return scanInstance(tx.QueryRowContext(ctx, "INSERT INTO approval_instances(template_id,biz_type,biz_id,title,applicant_id,form_data,snapshot_nodes,current_step,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING "+instanceCols, x.TemplateID, x.BizType, x.BizID, x.Title, x.ApplicantID, form, nodes, x.CurrentStep, x.Status))
+	schema, err := json.Marshal(x.SnapshotFormSchema)
+	if err != nil {
+		return x, err
+	}
+	return scanInstance(tx.QueryRowContext(ctx, "INSERT INTO approval_instances(template_id,biz_type,biz_id,title,applicant_id,form_data,snapshot_nodes,snapshot_form_schema,current_step,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING "+instanceCols, x.TemplateID, x.BizType, x.BizID, x.Title, x.ApplicantID, form, nodes, schema, x.CurrentStep, x.Status))
 }
 func (r *Repository) LockInstance(ctx context.Context, tx *sql.Tx, id int64) (Instance, error) {
 	return scanInstance(tx.QueryRowContext(ctx, "SELECT "+instanceCols+" FROM approval_instances WHERE id=$1 FOR UPDATE", id))
@@ -237,4 +286,74 @@ func (r *Repository) HasTask(ctx context.Context, instanceID, userID int64) (boo
 	var ok bool
 	err := r.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM approval_tasks WHERE instance_id=$1 AND approver_id=$2)", instanceID, userID).Scan(&ok)
 	return ok, err
+}
+
+func (r *Repository) InsertAttachment(ctx context.Context, a Attachment) (AttachmentMeta, error) {
+	_, err := r.DB.ExecContext(ctx, "INSERT INTO approval_attachments(id,uploader_id,filename,content_type,size_bytes,data,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)", a.ID, a.UploaderID, a.Filename, a.ContentType, a.SizeBytes, a.Data, a.ExpiresAt)
+	return a.AttachmentMeta, err
+}
+
+func (r *Repository) BindAttachment(ctx context.Context, tx *sql.Tx, id string, uploaderID, instanceID, maxSize int64) error {
+	var owner, size int64
+	var bound sql.NullInt64
+	var expires time.Time
+	err := tx.QueryRowContext(ctx, "SELECT uploader_id,instance_id,size_bytes,expires_at FROM approval_attachments WHERE id=$1 FOR UPDATE", id).Scan(&owner, &bound, &size, &expires)
+	if err != nil {
+		return dbError(err)
+	}
+	if owner != uploaderID || bound.Valid || size > maxSize || !expires.After(time.Now()) {
+		return ErrInvalid
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE approval_attachments SET instance_id=$2 WHERE id=$1", id, instanceID)
+	return err
+}
+
+func (r *Repository) DeleteUnboundAttachment(ctx context.Context, id string, ownerID int64) error {
+	result, err := r.DB.ExecContext(ctx, "DELETE FROM approval_attachments WHERE id=$1 AND uploader_id=$2 AND instance_id IS NULL", id, ownerID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) PurgeExpiredAttachments(ctx context.Context) (int64, error) {
+	result, err := r.DB.ExecContext(ctx, "DELETE FROM approval_attachments WHERE instance_id IS NULL AND expires_at < now()")
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+func (r *Repository) GetAttachment(ctx context.Context, id string) (Attachment, error) {
+	var a Attachment
+	var bound sql.NullInt64
+	err := r.DB.QueryRowContext(ctx, "SELECT id,uploader_id,instance_id,filename,content_type,size_bytes,data,expires_at FROM approval_attachments WHERE id=$1", id).Scan(&a.ID, &a.UploaderID, &bound, &a.Filename, &a.ContentType, &a.SizeBytes, &a.Data, &a.ExpiresAt)
+	if bound.Valid {
+		a.InstanceID = &bound.Int64
+	}
+	return a, dbError(err)
+}
+
+func (r *Repository) ListAttachments(ctx context.Context, instanceID int64) ([]AttachmentMeta, error) {
+	rows, err := r.DB.QueryContext(ctx, "SELECT id,filename,content_type,size_bytes FROM approval_attachments WHERE instance_id=$1 ORDER BY created_at,id", instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AttachmentMeta{}
+	for rows.Next() {
+		var a AttachmentMeta
+		if err = rows.Scan(&a.ID, &a.Filename, &a.ContentType, &a.SizeBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }

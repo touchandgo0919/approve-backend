@@ -42,33 +42,58 @@ type SnapshotNode struct {
 	Approvers    []Approver `json:"approvers"`
 }
 type Field struct {
-	Name  string `json:"name"`
-	Label string `json:"label"`
-	Type  string `json:"type"`
+	Name      string   `json:"name"`
+	Label     string   `json:"label"`
+	Type      string   `json:"type"`
+	Required  bool     `json:"required"`
+	Options   []string `json:"options,omitempty"`
+	MaxFiles  int      `json:"max_files,omitempty"`
+	MaxSizeMB int      `json:"max_size_mb,omitempty"`
 }
 type Template struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	BizType   string    `json:"biz_type"`
-	Priority  int       `json:"priority"`
-	Nodes     []Node    `json:"nodes"`
-	IsActive  bool      `json:"is_active"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID         int64     `json:"id"`
+	Name       string    `json:"name"`
+	BizType    string    `json:"biz_type"`
+	Priority   int       `json:"priority"`
+	Nodes      []Node    `json:"nodes"`
+	FormSchema []Field   `json:"form_schema"`
+	IsActive   bool      `json:"is_active"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+type FormDefinition struct {
+	TemplateID int64   `json:"template_id"`
+	Name       string  `json:"name"`
+	BizType    string  `json:"biz_type"`
+	Fields     []Field `json:"fields"`
 }
 type Instance struct {
-	ID            int64          `json:"id"`
-	TemplateID    int64          `json:"template_id"`
-	BizType       string         `json:"biz_type"`
-	BizID         int64          `json:"biz_id"`
-	Title         string         `json:"title"`
-	ApplicantID   int64          `json:"applicant_id"`
-	FormData      map[string]any `json:"form_data"`
-	SnapshotNodes []SnapshotNode `json:"snapshot_nodes"`
-	CurrentStep   int            `json:"current_step"`
-	Status        string         `json:"status"`
-	CreatedAt     time.Time      `json:"created_at"`
-	UpdatedAt     time.Time      `json:"updated_at"`
+	ID                 int64          `json:"id"`
+	TemplateID         int64          `json:"template_id"`
+	BizType            string         `json:"biz_type"`
+	BizID              int64          `json:"biz_id"`
+	Title              string         `json:"title"`
+	ApplicantID        int64          `json:"applicant_id"`
+	FormData           map[string]any `json:"form_data"`
+	SnapshotNodes      []SnapshotNode `json:"snapshot_nodes"`
+	SnapshotFormSchema []Field        `json:"snapshot_form_schema"`
+	CurrentStep        int            `json:"current_step"`
+	Status             string         `json:"status"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
+}
+type AttachmentMeta struct {
+	ID          string `json:"id"`
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+	SizeBytes   int64  `json:"size_bytes"`
+}
+type Attachment struct {
+	AttachmentMeta
+	UploaderID int64
+	InstanceID *int64
+	ExpiresAt  time.Time
+	Data       []byte
 }
 type Task struct {
 	ID             int64      `json:"id"`
@@ -89,8 +114,9 @@ type MyTask struct {
 	BizID   int64  `json:"biz_id"`
 }
 type Detail struct {
-	Instance Instance `json:"instance"`
-	Tasks    []Task   `json:"tasks"`
+	Instance    Instance         `json:"instance"`
+	Tasks       []Task           `json:"tasks"`
+	Attachments []AttachmentMeta `json:"attachments"`
 }
 type Principal struct {
 	ID    int64

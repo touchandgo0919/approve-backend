@@ -8,7 +8,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -69,12 +70,61 @@ func dbError(err error) error {
 	return err
 }
 
+func (s *Service) fieldsForTemplate(ctx context.Context, t Template) ([]Field, error) {
+	if len(t.FormSchema) > 0 {
+		return t.FormSchema, nil
+	}
+	if s.Fields == nil {
+		return []Field{}, nil
+	}
+	fields, err := s.Fields.Fields(ctx, t.BizType)
+	if errors.Is(err, ErrNotFound) {
+		return []Field{}, nil
+	}
+	return fields, err
+}
+
+func (s *Service) FormFor(ctx context.Context, biz string) (FormDefinition, error) {
+	t, err := s.Repo.MatchTemplate(ctx, s.Repo.DB, biz)
+	if err != nil {
+		return FormDefinition{}, dbError(err)
+	}
+	fields, err := s.fieldsForTemplate(ctx, t)
+	if err != nil {
+		return FormDefinition{}, err
+	}
+	return FormDefinition{TemplateID: t.ID, Name: t.Name, BizType: t.BizType, Fields: fields}, nil
+}
+
+func (s *Service) ListForms(ctx context.Context) ([]FormDefinition, error) {
+	templates, err := s.Repo.ListActiveForms(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FormDefinition, 0, len(templates))
+	for _, t := range templates {
+		fields, err := s.fieldsForTemplate(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, FormDefinition{TemplateID: t.ID, Name: t.Name, BizType: t.BizType, Fields: fields})
+	}
+	return out, nil
+}
+
 func (s *Service) Preview(ctx context.Context, biz string, form map[string]any) ([]SnapshotNode, error) {
+	return s.PreviewWithTemplate(ctx, biz, 0, form)
+}
+
+func (s *Service) PreviewWithTemplate(ctx context.Context, biz string, templateID int64, form map[string]any) ([]SnapshotNode, error) {
 	t, err := s.Repo.MatchTemplate(ctx, s.Repo.DB, biz)
 	if err != nil {
 		return nil, dbError(err)
 	}
-	fields, err := s.Fields.Fields(ctx, biz)
+	if templateID > 0 && t.ID != templateID {
+		return nil, ErrConflict
+	}
+	fields, err := s.fieldsForTemplate(ctx, t)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +134,10 @@ func (s *Service) SaveTemplate(ctx context.Context, t Template) (Template, error
 	if strings.TrimSpace(t.Name) == "" || len([]rune(t.Name)) > 100 || strings.TrimSpace(t.BizType) == "" || len(t.BizType) > 50 {
 		return t, ErrInvalid
 	}
-	fields, err := s.Fields.Fields(ctx, t.BizType)
+	if err := ValidateFormSchema(t.FormSchema); err != nil {
+		return t, err
+	}
+	fields, err := s.fieldsForTemplate(ctx, t)
 	if err != nil {
 		return t, err
 	}
@@ -95,10 +148,11 @@ func (s *Service) SaveTemplate(ctx context.Context, t Template) (Template, error
 }
 
 type StartInput struct {
-	BizType  string         `json:"biz_type"`
-	BizID    int64          `json:"biz_id"`
-	Title    string         `json:"title"`
-	FormData map[string]any `json:"form_data"`
+	TemplateID int64          `json:"template_id"`
+	BizType    string         `json:"biz_type"`
+	BizID      int64          `json:"biz_id"`
+	Title      string         `json:"title"`
+	FormData   map[string]any `json:"form_data"`
 }
 
 func (s *Service) Start(ctx context.Context, userID int64, in StartInput) (Instance, error) {
@@ -114,7 +168,10 @@ func (s *Service) Start(ctx context.Context, userID int64, in StartInput) (Insta
 	if err != nil {
 		return Instance{}, dbError(err)
 	}
-	fields, err := s.Fields.Fields(ctx, in.BizType)
+	if in.TemplateID > 0 && t.ID != in.TemplateID {
+		return Instance{}, ErrConflict
+	}
+	fields, err := s.fieldsForTemplate(ctx, t)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -126,9 +183,25 @@ func (s *Service) Start(ctx context.Context, userID int64, in StartInput) (Insta
 	if len(nodes) == 0 {
 		status = "APPROVED"
 	}
-	x, err := s.Repo.InsertInstance(ctx, tx, Instance{TemplateID: t.ID, BizType: in.BizType, BizID: in.BizID, Title: in.Title, ApplicantID: userID, FormData: in.FormData, SnapshotNodes: nodes, CurrentStep: 1, Status: status})
+	x, err := s.Repo.InsertInstance(ctx, tx, Instance{TemplateID: t.ID, BizType: in.BizType, BizID: in.BizID, Title: in.Title, ApplicantID: userID, FormData: in.FormData, SnapshotNodes: nodes, SnapshotFormSchema: fields, CurrentStep: 1, Status: status})
 	if err != nil {
 		return Instance{}, dbError(err)
+	}
+	bound := map[string]bool{}
+	for _, field := range fields {
+		if field.Type != "attachment" {
+			continue
+		}
+		ids, _ := attachmentIDs(in.FormData[field.Name])
+		for _, id := range ids {
+			if bound[id] {
+				return Instance{}, ErrInvalid
+			}
+			bound[id] = true
+			if err = s.Repo.BindAttachment(ctx, tx, id, userID, x.ID, int64(field.MaxSizeMB)*1024*1024); err != nil {
+				return Instance{}, err
+			}
+		}
 	}
 	var tasks []Task
 	if len(nodes) == 0 {
@@ -148,6 +221,54 @@ func (s *Service) Start(ctx context.Context, userID int64, in StartInput) (Insta
 		_ = s.notifier().Pending(ctx, x, tasks)
 	}
 	return x, nil
+}
+
+func (s *Service) UploadAttachment(ctx context.Context, userID int64, filename string, data []byte) (AttachmentMeta, error) {
+	filename = path.Base(strings.ReplaceAll(filename, "\\", "/"))
+	if userID <= 0 || strings.TrimSpace(filename) == "" || filename == "." || filename == ".." || len([]rune(filename)) > 255 || len(data) == 0 || len(data) > 10*1024*1024 {
+		return AttachmentMeta{}, ErrInvalid
+	}
+	for _, r := range filename {
+		if r < 32 || r == 127 {
+			return AttachmentMeta{}, ErrInvalid
+		}
+	}
+	id, _, err := token()
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	meta := AttachmentMeta{ID: id, Filename: filename, ContentType: http.DetectContentType(data), SizeBytes: int64(len(data))}
+	return s.Repo.InsertAttachment(ctx, Attachment{AttachmentMeta: meta, UploaderID: userID, ExpiresAt: s.now().Add(24 * time.Hour), Data: data})
+}
+
+func (s *Service) Attachment(ctx context.Context, id, quickToken string, principal *Principal) (Attachment, error) {
+	if len(id) != 43 {
+		return Attachment{}, ErrNotFound
+	}
+	a, err := s.Repo.GetAttachment(ctx, id)
+	if err != nil {
+		return Attachment{}, err
+	}
+	if a.InstanceID == nil {
+		return Attachment{}, ErrForbidden
+	}
+	if quickToken != "" {
+		d, _, err := s.Quick(ctx, quickToken)
+		if err != nil {
+			return Attachment{}, err
+		}
+		if d.Instance.ID != *a.InstanceID {
+			return Attachment{}, ErrForbidden
+		}
+	} else {
+		if principal == nil {
+			return Attachment{}, ErrForbidden
+		}
+		if _, err := s.Detail(ctx, *principal, *a.InstanceID); err != nil {
+			return Attachment{}, err
+		}
+	}
+	return a, nil
 }
 func (s *Service) createStep(ctx context.Context, tx *sql.Tx, x Instance, n SnapshotNode) ([]Task, error) {
 	tasks := make([]Task, 0, len(n.Approvers))
@@ -404,11 +525,13 @@ func (r *Repository) Detail(ctx context.Context, id int64) (Detail, error) {
 	if err != nil {
 		return Detail{}, err
 	}
-	return Detail{Instance: x, Tasks: tasks}, nil
+	attachments, err := r.ListAttachments(ctx, id)
+	if err != nil {
+		return Detail{}, err
+	}
+	return Detail{Instance: x, Tasks: tasks, Attachments: attachments}, nil
 }
 func (s *Service) FieldsFor(ctx context.Context, biz string) ([]Field, error) {
-	if s.Fields == nil {
-		return nil, fmt.Errorf("%w: fields not configured", ErrInvalid)
-	}
-	return s.Fields.Fields(ctx, biz)
+	form, err := s.FormFor(ctx, biz)
+	return form.Fields, err
 }

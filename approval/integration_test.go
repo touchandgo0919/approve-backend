@@ -1,11 +1,13 @@
 package approval
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -55,12 +57,14 @@ func TestPostgresFlow(t *testing.T) {
 	if err = db.PingContext(ctx); err != nil {
 		t.Fatal(err)
 	}
-	migration, err := os.ReadFile(filepath.Join("..", "migrations", "001_approval.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.ExecContext(ctx, string(migration)); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"001_approval.sql", "002_form_design.sql"} {
+		migration, readErr := os.ReadFile(filepath.Join("..", "migrations", name))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if _, err = db.ExecContext(ctx, string(migration)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
 	}
 	callback := &recordingCallback{}
 	service := &Service{Repo: &Repository{DB: db}, Fields: StaticFields{"TEST": {{Name: "amount", Type: "number"}}, "TEST_ALL_SKIP": {{Name: "amount", Type: "number"}}}, Callback: callback, PublicBaseURL: "https://example.test"}
@@ -193,5 +197,94 @@ func TestPostgresFlow(t *testing.T) {
 	}
 	if x.Status != "APPROVED" || len(x.SnapshotNodes) != 0 || callback.statuses[len(callback.statuses)-1] != "APPROVED" {
 		t.Fatalf("all skipped: %+v, callbacks %v", x, callback.statuses)
+	}
+
+	formTemplate, err := service.SaveTemplate(ctx, Template{Name: "custom form", BizType: "FORM", IsActive: true,
+		FormSchema: []Field{{Name: "amount", Label: "金额", Type: "number", Required: true}, {Name: "category", Label: "类别", Type: "select", Required: true, Options: []string{"hardware", "travel"}}, {Name: "receipt", Label: "票据", Type: "attachment", Required: true, MaxFiles: 2, MaxSizeMB: 1}},
+		Nodes:      []Node{{Step: 1, Name: "threshold", Type: "OR", ApproverType: "USER", Targets: []json.RawMessage{raw("101")}, ConditionLogic: "AND", Conditions: []Condition{{Field: "amount", Op: ">=", Value: 5000}, {Field: "category", Op: "==", Value: "hardware"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forms, err := service.ListForms(ctx)
+	if err != nil || len(forms) != 3 || forms[0].BizType != "FORM" {
+		t.Fatalf("form definitions: %+v %v", forms, err)
+	}
+	if _, err = service.Start(ctx, 99, StartInput{TemplateID: formTemplate.ID, BizType: "FORM", BizID: 20, Title: "missing receipt", FormData: map[string]any{"amount": 6000, "category": "hardware"}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("required attachment accepted: %v", err)
+	}
+	accessToken, err := (HMACAuth{Secret: []byte("integration-test-secret-at-least-32-bytes")}).Issue(Principal{ID: 99}, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uploadBody bytes.Buffer
+	writer := multipart.NewWriter(&uploadBody)
+	part, err := writer.CreateFormFile("file", "receipt.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("receipt contents"))
+	_ = writer.Close()
+	server := &Server{Service: service, Auth: HMACAuth{Secret: []byte("integration-test-secret-at-least-32-bytes")}}
+	uploadRequest := httptest.NewRequest(http.MethodPost, "/api/approval/attachments", &uploadBody)
+	uploadRequest.Header.Set("Content-Type", writer.FormDataContentType())
+	uploadRequest.Header.Set("Authorization", "Bearer "+accessToken)
+	uploadResponse := httptest.NewRecorder()
+	server.Routes().ServeHTTP(uploadResponse, uploadRequest)
+	if uploadResponse.Code != 201 {
+		t.Fatalf("upload HTTP: %d %s", uploadResponse.Code, uploadResponse.Body.String())
+	}
+	var uploaded AttachmentMeta
+	if err = json.Unmarshal(uploadResponse.Body.Bytes(), &uploaded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.Attachment(ctx, uploaded.ID, "", &Principal{ID: 99}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unbound file readable: %v", err)
+	}
+	formInput := StartInput{TemplateID: formTemplate.ID, BizType: "FORM", BizID: 21, Title: "custom", FormData: map[string]any{"amount": 6000, "category": "hardware", "receipt": []any{uploaded.ID}}}
+	if _, err = service.Start(ctx, 98, formInput); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("other user's file accepted: %v", err)
+	}
+	x, err = service.Start(ctx, 99, formInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(x.SnapshotNodes) != 1 || len(x.SnapshotFormSchema) != 3 {
+		t.Fatalf("form snapshot: %+v", x)
+	}
+	d, err = service.Detail(ctx, Principal{ID: 99}, x.ID)
+	if err != nil || len(d.Attachments) != 1 || d.Attachments[0].ID != uploaded.ID {
+		t.Fatalf("attached file missing: %+v %v", d.Attachments, err)
+	}
+	if _, err = service.Attachment(ctx, uploaded.ID, "", &Principal{ID: 98}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unrelated user can read file: %v", err)
+	}
+	attachment, err := service.Attachment(ctx, uploaded.ID, "", &Principal{ID: 99})
+	if err != nil || string(attachment.Data) != "receipt contents" {
+		t.Fatalf("applicant attachment: %v", err)
+	}
+	tasks, err = service.Repo.ListTasks(ctx, x.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link1, err = service.Refresh(ctx, Principal{ID: 99}, tasks[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quickToken := link1[len("https://example.test/approve/quick/"):]
+	downloadRequest := httptest.NewRequest(http.MethodGet, "/api/approval/attachments/"+uploaded.ID, nil)
+	downloadRequest.Header.Set("X-Approval-Token", quickToken)
+	downloadResponse := httptest.NewRecorder()
+	server.Routes().ServeHTTP(downloadResponse, downloadRequest)
+	if downloadResponse.Code != 200 || downloadResponse.Body.String() != "receipt contents" || downloadResponse.Header().Get("Content-Disposition") == "" {
+		t.Fatalf("quick attachment download: %d %s", downloadResponse.Code, downloadResponse.Body.String())
+	}
+	formTemplate.FormSchema[0].Label = "新金额标签"
+	if _, err = service.SaveTemplate(ctx, formTemplate); err != nil {
+		t.Fatal(err)
+	}
+	d, err = service.Detail(ctx, Principal{ID: 99}, x.ID)
+	if err != nil || d.Instance.SnapshotFormSchema[0].Label != "金额" {
+		t.Fatalf("historic form changed: %+v %v", d.Instance.SnapshotFormSchema, err)
 	}
 }

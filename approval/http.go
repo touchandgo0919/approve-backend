@@ -1,6 +1,7 @@
 package approval
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -228,19 +230,42 @@ func (s *Server) Routes() http.Handler {
 		}
 		writeJSON(w, 200, f)
 	})
+	m.HandleFunc("GET /api/approval/forms", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.auth(w, r); !ok {
+			return
+		}
+		forms, err := s.Service.ListForms(r.Context())
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, forms)
+	})
+	m.HandleFunc("GET /api/approval/form", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.auth(w, r); !ok {
+			return
+		}
+		form, err := s.Service.FormFor(r.Context(), r.URL.Query().Get("biz_type"))
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, form)
+	})
 	m.HandleFunc("POST /api/approval/preview", func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.auth(w, r); !ok {
 			return
 		}
 		var in struct {
-			BizType  string         `json:"biz_type"`
-			FormData map[string]any `json:"form_data"`
+			TemplateID int64          `json:"template_id"`
+			BizType    string         `json:"biz_type"`
+			FormData   map[string]any `json:"form_data"`
 		}
 		if e := jsonBody(r, &in); e != nil {
 			fail(w, e)
 			return
 		}
-		nodes, e := s.Service.Preview(r.Context(), in.BizType, in.FormData)
+		nodes, e := s.Service.PreviewWithTemplate(r.Context(), in.BizType, in.TemplateID, in.FormData)
 		if e != nil {
 			fail(w, e)
 			return
@@ -263,11 +288,12 @@ func (s *Server) Routes() http.Handler {
 			return
 		}
 		var in struct {
-			Name     string `json:"name"`
-			BizType  string `json:"biz_type"`
-			Priority int    `json:"priority"`
-			Nodes    []Node `json:"nodes"`
-			IsActive *bool  `json:"is_active"`
+			Name       string  `json:"name"`
+			BizType    string  `json:"biz_type"`
+			Priority   int     `json:"priority"`
+			Nodes      []Node  `json:"nodes"`
+			FormSchema []Field `json:"form_schema"`
+			IsActive   *bool   `json:"is_active"`
 		}
 		if e := jsonBody(r, &in); e != nil {
 			fail(w, e)
@@ -277,7 +303,7 @@ func (s *Server) Routes() http.Handler {
 		if in.IsActive != nil {
 			active = *in.IsActive
 		}
-		t := Template{Name: in.Name, BizType: in.BizType, Priority: in.Priority, Nodes: in.Nodes, IsActive: active}
+		t := Template{Name: in.Name, BizType: in.BizType, Priority: in.Priority, Nodes: in.Nodes, FormSchema: in.FormSchema, IsActive: active}
 		if r.Method == http.MethodPut {
 			var e error
 			t.ID, e = idParam(r)
@@ -326,6 +352,70 @@ func (s *Server) Routes() http.Handler {
 			return
 		}
 		writeJSON(w, 201, x)
+	})
+	m.HandleFunc("POST /api/approval/attachments", func(w http.ResponseWriter, r *http.Request) {
+		p, ok := s.auth(w, r)
+		if !ok {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 11*1024*1024)
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			fail(w, ErrInvalid)
+			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			fail(w, ErrInvalid)
+			return
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, 10*1024*1024+1))
+		if err != nil {
+			fail(w, ErrInvalid)
+			return
+		}
+		meta, err := s.Service.UploadAttachment(r.Context(), p.ID, header.Filename, data)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 201, meta)
+	})
+	m.HandleFunc("DELETE /api/approval/attachments/{id}", func(w http.ResponseWriter, r *http.Request) {
+		p, ok := s.auth(w, r)
+		if !ok {
+			return
+		}
+		if err := s.Service.Repo.DeleteUnboundAttachment(r.Context(), r.PathValue("id"), p.ID); err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"deleted": true})
+	})
+	m.HandleFunc("GET /api/approval/attachments/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var principal *Principal
+		quickToken := r.Header.Get("X-Approval-Token")
+		if quickToken == "" {
+			p, ok := s.auth(w, r)
+			if !ok {
+				return
+			}
+			principal = &p
+		}
+		a, err := s.Service.Attachment(r.Context(), r.PathValue("id"), quickToken, principal)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": a.Filename}))
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		http.ServeContent(w, r, a.Filename, time.Time{}, bytes.NewReader(a.Data))
 	})
 	act := func(action string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -424,7 +514,10 @@ func (s *Server) Routes() http.Handler {
 			fail(w, e)
 			return
 		}
-		fields, _ := s.Service.FieldsFor(r.Context(), d.Instance.BizType)
+		fields := d.Instance.SnapshotFormSchema
+		if len(fields) == 0 {
+			fields, _ = s.Service.FieldsFor(r.Context(), d.Instance.BizType)
+		}
 		writeJSON(w, 200, map[string]any{"detail": d, "task": t, "fields": fields})
 	})
 	return m
