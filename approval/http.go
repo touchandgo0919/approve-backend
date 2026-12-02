@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -58,9 +59,27 @@ func (a HMACAuth) Authenticate(_ context.Context, bearer string) (Principal, err
 	return Principal{ID: id, Admin: c.Admin}, nil
 }
 
+func (a HMACAuth) Issue(p Principal, expires time.Time) (string, error) {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payload, err := json.Marshal(struct {
+		Sub   string `json:"sub"`
+		Exp   int64  `json:"exp"`
+		Admin bool   `json:"admin"`
+	}{Sub: strconv.FormatInt(p.ID, 10), Exp: expires.Unix(), Admin: p.Admin})
+	if err != nil {
+		return "", err
+	}
+	unsigned := header + "." + base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, a.Secret)
+	mac.Write([]byte(unsigned))
+	return unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
 type Server struct {
-	Service *Service
-	Auth    Authenticator
+	Service          *Service
+	Auth             Authenticator
+	DemoPasswordHash []byte
+	CookieSecure     bool
 }
 
 func (s *Server) principal(r *http.Request) (Principal, error) {
@@ -68,10 +87,14 @@ func (s *Server) principal(r *http.Request) (Principal, error) {
 		return Principal{}, ErrForbidden
 	}
 	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
+	if strings.HasPrefix(h, "Bearer ") {
+		return s.Auth.Authenticate(r.Context(), strings.TrimPrefix(h, "Bearer "))
+	}
+	cookie, err := r.Cookie("approval_session")
+	if err != nil {
 		return Principal{}, ErrForbidden
 	}
-	return s.Auth.Authenticate(r.Context(), strings.TrimPrefix(h, "Bearer "))
+	return s.Auth.Authenticate(r.Context(), cookie.Value)
 }
 func jsonBody(r *http.Request, v any) error {
 	d := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
@@ -142,6 +165,55 @@ func idParam(r *http.Request) (int64, error) {
 }
 func (s *Server) Routes() http.Handler {
 	m := http.NewServeMux()
+	m.HandleFunc("GET /api/approval/health", func(w http.ResponseWriter, r *http.Request) {
+		if s.Service == nil || s.Service.Repo == nil || s.Service.Repo.DB.PingContext(r.Context()) != nil { writeJSON(w,http.StatusServiceUnavailable,map[string]string{"status":"unavailable"});return }
+		writeJSON(w,200,map[string]string{"status":"ok"})
+	})
+	m.HandleFunc("GET /api/approval/session", func(w http.ResponseWriter, r *http.Request) {
+		p, ok := s.auth(w, r)
+		if !ok {
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": p.ID, "admin": p.Admin})
+	})
+	m.HandleFunc("POST /api/approval/session", func(w http.ResponseWriter, r *http.Request) {
+		if len(s.DemoPasswordHash) != sha256.Size {
+			fail(w, ErrNotFound)
+			return
+		}
+		var in struct {
+			Password string `json:"password"`
+		}
+		if e := jsonBody(r, &in); e != nil {
+			fail(w, e)
+			return
+		}
+		if len(in.Password) < 20 || len(in.Password) > 128 {
+			fail(w, ErrForbidden)
+			return
+		}
+		digest := sha256.Sum256([]byte(in.Password))
+		if subtle.ConstantTimeCompare(digest[:], s.DemoPasswordHash) != 1 {
+			fail(w, ErrForbidden)
+			return
+		}
+		issuer, ok := s.Auth.(HMACAuth)
+		if !ok {
+			fail(w, ErrInvalid)
+			return
+		}
+		token, e := issuer.Issue(Principal{ID: 1, Admin: true}, time.Now().Add(8*time.Hour))
+		if e != nil {
+			fail(w, e)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "approval_session", Value: token, Path: "/", MaxAge: int((8 * time.Hour).Seconds()), HttpOnly: true, Secure: s.CookieSecure, SameSite: http.SameSiteLaxMode})
+		writeJSON(w, 200, map[string]any{"id": 1, "admin": true})
+	})
+	m.HandleFunc("DELETE /api/approval/session", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "approval_session", Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.CookieSecure, SameSite: http.SameSiteLaxMode})
+		writeJSON(w, 200, map[string]bool{"logged_out": true})
+	})
 	m.HandleFunc("GET /api/approval/fields", func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.auth(w, r); !ok {
 			return

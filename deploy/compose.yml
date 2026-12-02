@@ -1,0 +1,37 @@
+name: approve
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: approval
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}
+      POSTGRES_DB: approval
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U approval -d approval"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    build:
+      context: ./current
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://approval:${APP_DB_PASSWORD}@postgres:5432/approval?sslmode=disable
+      APP_AUTH_SECRET: ${APP_AUTH_SECRET:?APP_AUTH_SECRET is required}
+      APP_DEMO_PASSWORD_SHA256: ${APP_DEMO_PASSWORD_SHA256:?APP_DEMO_PASSWORD_SHA256 is required}
+      PUBLIC_BASE_URL: https://approve.zhaojianing.com
+      LISTEN_ADDR: :8085
+      APP_COOKIE_SECURE: "true"
+    ports:
+      - "127.0.0.1:8085:8085"
+
+volumes:
+  postgres-data:

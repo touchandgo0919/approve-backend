@@ -3,14 +3,15 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net/http"
 	"os"
 	"time"
 
-	"github.com/touchandgo0919/approve-backend/approval"
 	_ "github.com/lib/pq"
+	"github.com/touchandgo0919/approve-backend/approval"
 )
 
 type staticRoles map[string][]approval.Approver
@@ -56,6 +57,13 @@ func main() {
 	}
 	svc := &approval.Service{Repo: &approval.Repository{DB: db}, Fields: fields, Roles: roles, PublicBaseURL: os.Getenv("PUBLIC_BASE_URL")}
 	server := &approval.Server{Service: svc, Auth: approval.HMACAuth{Secret: []byte(secret)}}
+	if raw := os.Getenv("APP_DEMO_PASSWORD_SHA256"); raw != "" {
+		server.DemoPasswordHash, err = hex.DecodeString(raw)
+		if err != nil || len(server.DemoPasswordHash) != 32 {
+			log.Fatal("APP_DEMO_PASSWORD_SHA256 must be 64 hex characters")
+		}
+	}
+	server.CookieSecure = os.Getenv("APP_COOKIE_SECURE") != "false"
 	addr := os.Getenv("LISTEN_ADDR")
 	if addr == "" {
 		addr = ":8080"
