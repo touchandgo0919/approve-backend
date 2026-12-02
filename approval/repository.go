@@ -1,0 +1,240 @@
+package approval
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+type Repository struct{ DB *sql.DB }
+type queryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func decodeTemplate(row *sql.Row) (Template, error) {
+	var t Template
+	var raw []byte
+	err := row.Scan(&t.ID, &t.Name, &t.BizType, &t.Priority, &raw, &t.IsActive, &t.CreatedAt, &t.UpdatedAt)
+	if err != nil {
+		return t, err
+	}
+	err = json.Unmarshal(raw, &t.Nodes)
+	return t, err
+}
+
+const templateCols = "id,name,biz_type,priority,nodes,is_active,created_at,updated_at"
+
+func (r *Repository) MatchTemplate(ctx context.Context, q queryer, biz string) (Template, error) {
+	return decodeTemplate(q.QueryRowContext(ctx, "SELECT "+templateCols+" FROM approval_templates WHERE biz_type=$1 AND is_active ORDER BY priority DESC,id ASC LIMIT 1", biz))
+}
+func (r *Repository) ListTemplates(ctx context.Context) ([]Template, error) {
+	rows, err := r.DB.QueryContext(ctx, "SELECT "+templateCols+" FROM approval_templates ORDER BY biz_type,priority DESC,id ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Template{}
+	for rows.Next() {
+		var t Template
+		var raw []byte
+		if err = rows.Scan(&t.ID, &t.Name, &t.BizType, &t.Priority, &raw, &t.IsActive, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(raw, &t.Nodes); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+func (r *Repository) SaveTemplate(ctx context.Context, t Template) (Template, error) {
+	raw, err := json.Marshal(t.Nodes)
+	if err != nil {
+		return t, err
+	}
+	if t.ID == 0 {
+		return decodeTemplate(r.DB.QueryRowContext(ctx, "INSERT INTO approval_templates(name,biz_type,priority,nodes,is_active) VALUES($1,$2,$3,$4,$5) RETURNING "+templateCols, t.Name, t.BizType, t.Priority, raw, t.IsActive))
+	}
+	out, err := decodeTemplate(r.DB.QueryRowContext(ctx, "UPDATE approval_templates SET name=$2,biz_type=$3,priority=$4,nodes=$5,is_active=$6,updated_at=now() WHERE id=$1 RETURNING "+templateCols, t.ID, t.Name, t.BizType, t.Priority, raw, t.IsActive))
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, ErrNotFound
+	}
+	return out, err
+}
+func (r *Repository) DeactivateTemplate(ctx context.Context, id int64) error {
+	result, err := r.DB.ExecContext(ctx, "UPDATE approval_templates SET is_active=false,updated_at=now() WHERE id=$1", id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const instanceCols = "id,template_id,biz_type,biz_id,title,applicant_id,form_data,snapshot_nodes,current_step,status,created_at,updated_at"
+
+func scanInstance(row *sql.Row) (Instance, error) {
+	var x Instance
+	var form, nodes []byte
+	err := row.Scan(&x.ID, &x.TemplateID, &x.BizType, &x.BizID, &x.Title, &x.ApplicantID, &form, &nodes, &x.CurrentStep, &x.Status, &x.CreatedAt, &x.UpdatedAt)
+	if err != nil {
+		return x, err
+	}
+	if err = json.Unmarshal(form, &x.FormData); err != nil {
+		return x, err
+	}
+	err = json.Unmarshal(nodes, &x.SnapshotNodes)
+	return x, err
+}
+func (r *Repository) InsertInstance(ctx context.Context, tx *sql.Tx, x Instance) (Instance, error) {
+	form, err := json.Marshal(x.FormData)
+	if err != nil {
+		return x, err
+	}
+	nodes, err := json.Marshal(x.SnapshotNodes)
+	if err != nil {
+		return x, err
+	}
+	return scanInstance(tx.QueryRowContext(ctx, "INSERT INTO approval_instances(template_id,biz_type,biz_id,title,applicant_id,form_data,snapshot_nodes,current_step,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING "+instanceCols, x.TemplateID, x.BizType, x.BizID, x.Title, x.ApplicantID, form, nodes, x.CurrentStep, x.Status))
+}
+func (r *Repository) LockInstance(ctx context.Context, tx *sql.Tx, id int64) (Instance, error) {
+	return scanInstance(tx.QueryRowContext(ctx, "SELECT "+instanceCols+" FROM approval_instances WHERE id=$1 FOR UPDATE", id))
+}
+func (r *Repository) GetInstance(ctx context.Context, id int64) (Instance, error) {
+	return scanInstance(r.DB.QueryRowContext(ctx, "SELECT "+instanceCols+" FROM approval_instances WHERE id=$1", id))
+}
+func (r *Repository) UpdateInstance(ctx context.Context, tx *sql.Tx, x Instance) error {
+	_, err := tx.ExecContext(ctx, "UPDATE approval_instances SET current_step=$2,status=$3,updated_at=now() WHERE id=$1", x.ID, x.CurrentStep, x.Status)
+	return err
+}
+
+const taskCols = "id,instance_id,step_order,node_name,approver_id,status,comment,handled_at,created_at,token_expires_at"
+
+func scanTask(s interface{ Scan(...any) error }) (Task, error) {
+	var t Task
+	var comment sql.NullString
+	var handled, expires sql.NullTime
+	err := s.Scan(&t.ID, &t.InstanceID, &t.StepOrder, &t.NodeName, &t.ApproverID, &t.Status, &comment, &handled, &t.CreatedAt, &expires)
+	if comment.Valid {
+		t.Comment = &comment.String
+	}
+	if handled.Valid {
+		t.HandledAt = &handled.Time
+	}
+	if expires.Valid {
+		t.TokenExpiresAt = &expires.Time
+	}
+	return t, err
+}
+func (r *Repository) InsertTask(ctx context.Context, tx *sql.Tx, t Task, hash string, expiry time.Time) (Task, error) {
+	return scanTask(tx.QueryRowContext(ctx, "INSERT INTO approval_tasks(instance_id,step_order,node_name,approver_id,status,action_token,token_expires_at) VALUES($1,$2,$3,$4,'PENDING',$5,$6) RETURNING "+taskCols, t.InstanceID, t.StepOrder, t.NodeName, t.ApproverID, hash, expiry))
+}
+func (r *Repository) TokenTaskID(ctx context.Context, hash string) (int64, error) {
+	var id int64
+	err := r.DB.QueryRowContext(ctx, "SELECT id FROM approval_tasks WHERE action_token=$1", hash).Scan(&id)
+	return id, err
+}
+func (r *Repository) TaskInstanceID(ctx context.Context, id int64) (int64, error) {
+	var x int64
+	err := r.DB.QueryRowContext(ctx, "SELECT instance_id FROM approval_tasks WHERE id=$1", id).Scan(&x)
+	return x, err
+}
+func (r *Repository) LockTask(ctx context.Context, tx *sql.Tx, id int64) (Task, string, error) {
+	var hash sql.NullString
+	var t Task
+	var comment sql.NullString
+	var handled, expires sql.NullTime
+	err := tx.QueryRowContext(ctx, "SELECT "+taskCols+",action_token FROM approval_tasks WHERE id=$1 FOR UPDATE", id).Scan(&t.ID, &t.InstanceID, &t.StepOrder, &t.NodeName, &t.ApproverID, &t.Status, &comment, &handled, &t.CreatedAt, &expires, &hash)
+	if comment.Valid {
+		t.Comment = &comment.String
+	}
+	if handled.Valid {
+		t.HandledAt = &handled.Time
+	}
+	if expires.Valid {
+		t.TokenExpiresAt = &expires.Time
+	}
+	return t, hash.String, err
+}
+func (r *Repository) GetTaskByHash(ctx context.Context, hash string) (Task, error) {
+	return scanTask(r.DB.QueryRowContext(ctx, "SELECT "+taskCols+" FROM approval_tasks WHERE action_token=$1", hash))
+}
+func (r *Repository) SetTaskResult(ctx context.Context, tx *sql.Tx, id int64, status, comment string) error {
+	_, err := tx.ExecContext(ctx, "UPDATE approval_tasks SET status=$2,comment=$3,handled_at=now(),action_token=NULL,token_expires_at=NULL WHERE id=$1", id, status, comment)
+	return err
+}
+func (r *Repository) SkipPending(ctx context.Context, tx *sql.Tx, instanceID int64, step int) error {
+	_, err := tx.ExecContext(ctx, "UPDATE approval_tasks SET status='SKIPPED',handled_at=now(),action_token=NULL,token_expires_at=NULL WHERE instance_id=$1 AND step_order=$2 AND status='PENDING'", instanceID, step)
+	return err
+}
+func (r *Repository) SkipAllPending(ctx context.Context, tx *sql.Tx, instanceID int64) error {
+	_, err := tx.ExecContext(ctx, "UPDATE approval_tasks SET status='SKIPPED',handled_at=now(),action_token=NULL,token_expires_at=NULL WHERE instance_id=$1 AND status='PENDING'", instanceID)
+	return err
+}
+func (r *Repository) PendingCount(ctx context.Context, tx *sql.Tx, instanceID int64, step int) (int, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, "SELECT count(*) FROM approval_tasks WHERE instance_id=$1 AND step_order=$2 AND status='PENDING'", instanceID, step).Scan(&n)
+	return n, err
+}
+func (r *Repository) RefreshToken(ctx context.Context, tx *sql.Tx, id int64, hash string, expiry time.Time) error {
+	_, err := tx.ExecContext(ctx, "UPDATE approval_tasks SET action_token=$2,token_expires_at=$3 WHERE id=$1", id, hash, expiry)
+	return err
+}
+func (r *Repository) ListTasks(ctx context.Context, instanceID int64) ([]Task, error) {
+	rows, err := r.DB.QueryContext(ctx, "SELECT "+taskCols+" FROM approval_tasks WHERE instance_id=$1 ORDER BY step_order,id", instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Task{}
+	for rows.Next() {
+		t, e := scanTask(rows)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+func (r *Repository) ListMyTasks(ctx context.Context, userID int64) ([]MyTask, error) {
+	rows, err := r.DB.QueryContext(ctx, "SELECT t.id,t.instance_id,t.step_order,t.node_name,t.approver_id,t.status,t.comment,t.handled_at,t.created_at,t.token_expires_at,i.title,i.biz_type,i.biz_id FROM approval_tasks t JOIN approval_instances i ON i.id=t.instance_id WHERE t.approver_id=$1 AND t.status='PENDING' ORDER BY t.created_at DESC LIMIT 200", userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MyTask{}
+	for rows.Next() {
+		var m MyTask
+		var comment sql.NullString
+		var handled, expires sql.NullTime
+		err = rows.Scan(&m.ID, &m.InstanceID, &m.StepOrder, &m.NodeName, &m.ApproverID, &m.Status, &comment, &handled, &m.CreatedAt, &expires, &m.Title, &m.BizType, &m.BizID)
+		if err != nil {
+			return nil, err
+		}
+		if comment.Valid {
+			m.Comment = &comment.String
+		}
+		if handled.Valid {
+			m.HandledAt = &handled.Time
+		}
+		if expires.Valid {
+			m.TokenExpiresAt = &expires.Time
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+func (r *Repository) HasTask(ctx context.Context, instanceID, userID int64) (bool, error) {
+	var ok bool
+	err := r.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM approval_tasks WHERE instance_id=$1 AND approver_id=$2)", instanceID, userID).Scan(&ok)
+	return ok, err
+}

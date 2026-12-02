@@ -1,0 +1,133 @@
+package approval
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+var (
+	ErrInvalid   = errors.New("invalid request")
+	ErrForbidden = errors.New("forbidden")
+	ErrNotFound  = errors.New("not found")
+	ErrConflict  = errors.New("approval state changed")
+	ErrExpired   = errors.New("approval link expired")
+)
+
+type Condition struct {
+	Field string `json:"field"`
+	Op    string `json:"op"`
+	Value any    `json:"value"`
+}
+type Node struct {
+	Step           int               `json:"step"`
+	Name           string            `json:"name"`
+	Type           string            `json:"type"`
+	ApproverType   string            `json:"approver_type"`
+	Targets        []json.RawMessage `json:"targets"`
+	ConditionLogic string            `json:"condition_logic"`
+	Conditions     []Condition       `json:"conditions"`
+}
+type Approver struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+type SnapshotNode struct {
+	Step         int        `json:"step"`
+	TemplateStep int        `json:"template_step"`
+	Name         string     `json:"name"`
+	Type         string     `json:"type"`
+	Approvers    []Approver `json:"approvers"`
+}
+type Field struct {
+	Name  string `json:"name"`
+	Label string `json:"label"`
+	Type  string `json:"type"`
+}
+type Template struct {
+	ID        int64     `json:"id"`
+	Name      string    `json:"name"`
+	BizType   string    `json:"biz_type"`
+	Priority  int       `json:"priority"`
+	Nodes     []Node    `json:"nodes"`
+	IsActive  bool      `json:"is_active"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+type Instance struct {
+	ID            int64          `json:"id"`
+	TemplateID    int64          `json:"template_id"`
+	BizType       string         `json:"biz_type"`
+	BizID         int64          `json:"biz_id"`
+	Title         string         `json:"title"`
+	ApplicantID   int64          `json:"applicant_id"`
+	FormData      map[string]any `json:"form_data"`
+	SnapshotNodes []SnapshotNode `json:"snapshot_nodes"`
+	CurrentStep   int            `json:"current_step"`
+	Status        string         `json:"status"`
+	CreatedAt     time.Time      `json:"created_at"`
+	UpdatedAt     time.Time      `json:"updated_at"`
+}
+type Task struct {
+	ID             int64      `json:"id"`
+	InstanceID     int64      `json:"instance_id"`
+	StepOrder      int        `json:"step_order"`
+	NodeName       string     `json:"node_name"`
+	ApproverID     int64      `json:"approver_id"`
+	Status         string     `json:"status"`
+	Comment        *string    `json:"comment"`
+	HandledAt      *time.Time `json:"handled_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	TokenExpiresAt *time.Time `json:"token_expires_at,omitempty"`
+}
+type MyTask struct {
+	Task
+	Title   string `json:"title"`
+	BizType string `json:"biz_type"`
+	BizID   int64  `json:"biz_id"`
+}
+type Detail struct {
+	Instance Instance `json:"instance"`
+	Tasks    []Task   `json:"tasks"`
+}
+type Principal struct {
+	ID    int64
+	Admin bool
+}
+type Authenticator interface {
+	Authenticate(context.Context, string) (Principal, error)
+}
+type RoleResolver interface {
+	ResolveRole(context.Context, string) ([]Approver, error)
+}
+type FieldRegistry interface {
+	Fields(context.Context, string) ([]Field, error)
+}
+
+// ApprovalCallback executes in the same transaction as the status change.
+// Implementations should update business rows through tx; do not perform network I/O here.
+type ApprovalCallback interface {
+	OnStatusChange(context.Context, *sql.Tx, Instance) error
+}
+type Notifier interface {
+	Pending(context.Context, Instance, []Task) error
+}
+type NoopCallback struct{}
+
+func (NoopCallback) OnStatusChange(context.Context, *sql.Tx, Instance) error { return nil }
+
+type NoopNotifier struct{}
+
+func (NoopNotifier) Pending(context.Context, Instance, []Task) error { return nil }
+
+type StaticFields map[string][]Field
+
+func (s StaticFields) Fields(_ context.Context, biz string) ([]Field, error) {
+	f, ok := s[biz]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return f, nil
+}

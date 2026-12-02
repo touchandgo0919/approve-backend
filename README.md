@@ -1,0 +1,73 @@
+# approve-backend
+
+Go + PostgreSQL 通用审批 API。基于线性步骤、节点条件跳过和发起时快照。核心代码按 `approval/http.go`（Handler）、`approval/service.go`（Service）、`approval/repository.go`（Repository）分层。无第三方 IM 依赖。
+
+## 启动
+
+在 PostgreSQL 执行 [`migrations/001_approval.sql`](migrations/001_approval.sql)，然后设置环境变量并启动：
+
+```sh
+export DATABASE_URL='postgres://user:password@localhost:5432/app?sslmode=disable'
+export APP_AUTH_SECRET='replace-with-at-least-32-random-bytes'
+export PUBLIC_BASE_URL='https://example.com'
+go run ./cmd/server
+```
+
+| 变量 | 用途 |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL 连接串，必填 |
+| `APP_AUTH_SECRET` | 用于验证主系统签发的 HS256 JWT，至少 32 字节，必填 |
+| `PUBLIC_BASE_URL` | 快捷审批链接的前端站点地址；空值时返回相对路径 |
+| `LISTEN_ADDR` | API 监听地址，默认 `:8080` |
+| `APP_ROLES_JSON` | 可选，角色到审批人数组的静态映射 |
+| `APP_FIELDS_JSON` | 可选，业务类型到条件字段白名单的静态映射 |
+
+`APP_ROLES_JSON` 示例：`{"dept_manager":[{"id":1001,"name":"张主管"}]}`。`APP_FIELDS_JSON` 示例：`{"EXPENSE":[{"name":"amount","label":"金额","type":"number"}]}`，字段类型支持 `number`、`string`、`boolean`。生产系统可替换 `RoleResolver`、`FieldRegistry`，从已有的用户和业务服务读取。
+
+## 鉴权和快捷链接
+
+除 `GET /api/approval/quick/:token` 及携带 `action_token` 的同意/驳回外，接口要求 Bearer 身份。示例 `HMACAuth` 接受 HS256 JWT，包含数字字符串 `sub`、Unix 秒时间戳 `exp`；模板管理需要 `admin:true`。可替换 `Authenticator` 接入主系统现有 session/JWT。发起人 ID 由服务端登录态取得，不接受请求体指定。
+
+每个待办使用密码学随机令牌。数据库 `action_token` 列仅保存 SHA-256 摘要；令牌有效期 48 小时，刷新后旧令牌立即失效，处理、跳过或撤回后令牌作废。生产环境必须使用 HTTPS。`form_data` 是会展示给链接持有者的表单摘要，勿传原始敏感数据。
+
+## API
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /api/approval/fields?biz_type=EXPENSE` | 条件字段白名单 |
+| `POST /api/approval/preview` | 不落库预览实际节点和审批人 |
+| `GET/POST /api/approval/templates` | 列表、创建模板（管理员） |
+| `PUT/DELETE /api/approval/templates/:id` | 修改、停用模板（管理员；停用保留已有实例） |
+| `POST /api/approval/start` | 创建审批实例与首节点待办 |
+| `POST /api/approval/approve`、`/reject` | 同意、驳回；登录态或快捷令牌 |
+| `POST /api/approval/cancel` | 发起人撤回待审批实例 |
+| `POST /api/approval/tasks/:id/refresh-token` | 发起人刷新链接以复制、催办 |
+| `GET /api/approval/instances/:id` | 实例及审批记录 |
+| `GET /api/approval/my-tasks` | 当前用户待办 |
+| `GET /api/approval/quick/:token` | 免登读取待办摘要及历史 |
+
+示例模板节点：
+
+```json
+[{"step":1,"name":"主管审批","type":"OR","approver_type":"ROLE","targets":["dept_manager"],"condition_logic":"AND","conditions":[]},{"step":2,"name":"财务终审","type":"AND","approver_type":"USER","targets":[1001,1002],"condition_logic":"AND","conditions":[{"field":"amount","op":">=","value":5000}]}]
+```
+
+`POST /api/approval/start` 请求体：
+
+```json
+{"biz_type":"EXPENSE","biz_id":42,"title":"设备报销","form_data":{"amount":6200,"category":"hardware"}}
+```
+
+条件支持 `==`、`!=`、`>`、`>=`、`<`、`<=`、`in`。数值统一比较为 `float64`。同一业务类型按启用模板的优先级降序、ID 升序匹配；条件不满足的节点不进入快照。全部跳过时实例直接通过。或签一人通过即跳过同节点其他待办；会签需全员通过；驳回立即结束。
+
+状态变为 `APPROVED`、`REJECTED`、`CANCELED` 时，`ApprovalCallback.OnStatusChange(ctx, tx, instance)` 在审批事务内执行，失败则整体回滚。实现时应使用传入的 `tx` 更新同一数据库中的业务单据，不要在事务内调用外部网络。`Notifier.Pending` 在提交后执行，默认空实现。
+
+## 测试
+
+```sh
+go test ./...
+go vet ./...
+TEST_DATABASE_URL='postgres://user:password@localhost:5432/testdb?sslmode=disable' go test -run TestPostgresFlow -v ./approval
+```
+
+集成测试使用独立 schema，测试结束后删除该 schema。覆盖 SQL 迁移、或签、会签、驳回、撤回、条件跳过、自动通过、令牌刷新和待办查询。
