@@ -13,7 +13,7 @@
 - `/srv/approve/acme`：Certbot HTTP 验证目录
 - `127.0.0.1:8085`：仅本机可访问的 API 端口
 
-PostgreSQL 不发布主机端口，数据保存在 Compose 命名卷 `approve_postgres-data`，附件字节保存在同一独立数据库的 `approval_attachments` 表中。新库依次执行 `001_approval.sql`、`002_form_design.sql`；`seed_demo.sql` 幂等插入或补充一套带自定义表单的示例模板。
+PostgreSQL 不发布主机端口，数据保存在 Compose 命名卷 `approve_postgres-data`，附件字节保存在同一独立数据库的 `approval_attachments` 表中。新库依次执行 `001_approval.sql`、`002_form_design.sql`、`003_directory_and_node_forms.sql`；`seed_demo.sql` 幂等插入或补充一套带自定义表单的示例模板。
 
 ## 部署顺序
 
@@ -24,6 +24,7 @@ PostgreSQL 不发布主机端口，数据保存在 Compose 命名卷 `approve_po
    ```sh
    docker compose -f /srv/approve/backend/compose.yml exec -T postgres psql -v ON_ERROR_STOP=1 -U approval -d approval < /srv/approve/backend/current/001_approval.sql
    docker compose -f /srv/approve/backend/compose.yml exec -T postgres psql -v ON_ERROR_STOP=1 -U approval -d approval < /srv/approve/backend/current/002_form_design.sql
+   docker compose -f /srv/approve/backend/compose.yml exec -T postgres psql -v ON_ERROR_STOP=1 -U approval -d approval < /srv/approve/backend/current/003_directory_and_node_forms.sql
    docker compose -f /srv/approve/backend/compose.yml exec -T postgres psql -v ON_ERROR_STOP=1 -U approval -d approval < /srv/approve/backend/current/seed_demo.sql
    docker compose -f /srv/approve/backend/compose.yml up -d --build api
    ```
@@ -31,7 +32,7 @@ PostgreSQL 不发布主机端口，数据保存在 Compose 命名卷 `approve_po
 4. 启用 `nginx-http.conf`，使用 Certbot webroot 为域名签发证书，然后替换为 `nginx-https.conf`。每次替换前运行 `nginx -t`，成功后才 reload。
 5. 验证 `https://approve.zhaojianing.com/api/approval/health`、登录、预览、发起、复制链接、免登同意或驳回及失效页。
 
-已有测试库升级时先备份数据库，仅执行尚未应用的 `002_form_design.sql`，随后运行最新的 `seed_demo.sql`，最后替换后端和前端版本。原有实例的表单快照列会初始化为空数组；新发起实例会写入完整字段快照。旧实例仍保留原始 `form_data`。
+已有测试库升级时先备份数据库，仅执行尚未应用的迁移，随后运行最新的 `seed_demo.sql`，最后替换后端和前端版本。`003` 会按业务类型给已有模板和实例补分类、添加用户角色目录及节点处理数据列；已有实例的节点表单维持为空，新实例保存完整快照。
 
 ## 更新和回滚
 

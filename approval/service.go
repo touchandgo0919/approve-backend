@@ -93,7 +93,7 @@ func (s *Service) FormFor(ctx context.Context, biz string) (FormDefinition, erro
 	if err != nil {
 		return FormDefinition{}, err
 	}
-	return FormDefinition{TemplateID: t.ID, Name: t.Name, BizType: t.BizType, Fields: fields}, nil
+	return FormDefinition{TemplateID: t.ID, Name: t.Name, BizType: t.BizType, Category: t.Category, Fields: fields}, nil
 }
 
 func (s *Service) ListForms(ctx context.Context) ([]FormDefinition, error) {
@@ -107,7 +107,7 @@ func (s *Service) ListForms(ctx context.Context) ([]FormDefinition, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, FormDefinition{TemplateID: t.ID, Name: t.Name, BizType: t.BizType, Fields: fields})
+		out = append(out, FormDefinition{TemplateID: t.ID, Name: t.Name, BizType: t.BizType, Category: t.Category, Fields: fields})
 	}
 	return out, nil
 }
@@ -128,9 +128,39 @@ func (s *Service) PreviewWithTemplate(ctx context.Context, biz string, templateI
 	if err != nil {
 		return nil, err
 	}
-	return Evaluate(ctx, t.Nodes, form, fields, s.Roles)
+	nodes, err := Evaluate(ctx, t.Nodes, form, fields, s.Roles)
+	if err != nil {
+		return nil, err
+	}
+	return s.namedApprovers(ctx, nodes)
+}
+func (s *Service) namedApprovers(ctx context.Context, nodes []SnapshotNode) ([]SnapshotNode, error) {
+	ids := []int64{}
+	for _, node := range nodes {
+		for _, approver := range node.Approvers {
+			ids = append(ids, approver.ID)
+		}
+	}
+	names, err := s.Repo.ApproverNames(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		for j := range nodes[i].Approvers {
+			if name := names[nodes[i].Approvers[j].ID]; name != "" {
+				nodes[i].Approvers[j].Name = name
+			}
+		}
+	}
+	return nodes, nil
 }
 func (s *Service) SaveTemplate(ctx context.Context, t Template) (Template, error) {
+	if t.Category == "" {
+		t.Category = "ADMIN"
+	}
+	if t.Category != "ADMIN" && t.Category != "HR" && t.Category != "FINANCE" && t.Category != "PROJECT" {
+		return t, ErrInvalid
+	}
 	if strings.TrimSpace(t.Name) == "" || len([]rune(t.Name)) > 100 || strings.TrimSpace(t.BizType) == "" || len(t.BizType) > 50 {
 		return t, ErrInvalid
 	}
@@ -179,11 +209,15 @@ func (s *Service) Start(ctx context.Context, userID int64, in StartInput) (Insta
 	if err != nil {
 		return Instance{}, err
 	}
+	nodes, err = s.namedApprovers(ctx, nodes)
+	if err != nil {
+		return Instance{}, err
+	}
 	status := "PENDING"
 	if len(nodes) == 0 {
 		status = "APPROVED"
 	}
-	x, err := s.Repo.InsertInstance(ctx, tx, Instance{TemplateID: t.ID, BizType: in.BizType, BizID: in.BizID, Title: in.Title, ApplicantID: userID, FormData: in.FormData, SnapshotNodes: nodes, SnapshotFormSchema: fields, CurrentStep: 1, Status: status})
+	x, err := s.Repo.InsertInstance(ctx, tx, Instance{TemplateID: t.ID, BizType: in.BizType, Category: t.Category, BizID: in.BizID, Title: in.Title, ApplicantID: userID, FormData: in.FormData, SnapshotNodes: nodes, SnapshotFormSchema: fields, CurrentStep: 1, Status: status})
 	if err != nil {
 		return Instance{}, dbError(err)
 	}
@@ -232,6 +266,13 @@ func (s *Service) UploadAttachment(ctx context.Context, userID int64, filename s
 		if r < 32 || r == 127 {
 			return AttachmentMeta{}, ErrInvalid
 		}
+	}
+	unbound, err := s.Repo.UnboundAttachmentBytes(ctx, userID)
+	if err != nil {
+		return AttachmentMeta{}, err
+	}
+	if unbound+int64(len(data)) > 100*1024*1024 {
+		return AttachmentMeta{}, ErrInvalid
 	}
 	id, _, err := token()
 	if err != nil {
@@ -305,9 +346,10 @@ func transition(nodeType, action string, pendingAfter int) (advance, skipPeers b
 }
 
 type ActionInput struct {
-	TaskID      int64  `json:"task_id"`
-	ActionToken string `json:"action_token"`
-	Comment     string `json:"comment"`
+	TaskID      int64          `json:"task_id"`
+	ActionToken string         `json:"action_token"`
+	Comment     string         `json:"comment"`
+	FormData    map[string]any `json:"form_data"`
 }
 
 func (s *Service) Act(ctx context.Context, principal *Principal, in ActionInput, action string) (Detail, error) {
@@ -362,10 +404,36 @@ func (s *Service) Act(ctx context.Context, principal *Principal, in ActionInput,
 	if x.Status != "PENDING" || t.Status != "PENDING" || t.StepOrder != x.CurrentStep {
 		return Detail{}, ErrConflict
 	}
-	if err = s.Repo.SetTaskResult(ctx, tx, t.ID, action, in.Comment); err != nil {
+	node := x.SnapshotNodes[x.CurrentStep-1]
+	if action == "APPROVED" {
+		if in.FormData == nil {
+			in.FormData = map[string]any{}
+		}
+		if err = ValidateFormData(node.FormSchema, in.FormData); err != nil {
+			return Detail{}, err
+		}
+		bound := map[string]bool{}
+		for _, field := range node.FormSchema {
+			if field.Type != "attachment" {
+				continue
+			}
+			ids, _ := attachmentIDs(in.FormData[field.Name])
+			for _, id := range ids {
+				if bound[id] {
+					return Detail{}, ErrInvalid
+				}
+				bound[id] = true
+				if err = s.Repo.BindAttachment(ctx, tx, id, t.ApproverID, x.ID, int64(field.MaxSizeMB)*1024*1024); err != nil {
+					return Detail{}, err
+				}
+			}
+		}
+	} else if len(in.FormData) > 0 {
+		return Detail{}, ErrInvalid
+	}
+	if err = s.Repo.SetTaskResult(ctx, tx, t.ID, action, in.Comment, in.FormData); err != nil {
 		return Detail{}, err
 	}
-	node := x.SnapshotNodes[x.CurrentStep-1]
 	remaining := 0
 	if node.Type == "AND" && action == "APPROVED" {
 		remaining, err = s.Repo.PendingCount(ctx, tx, x.ID, x.CurrentStep)

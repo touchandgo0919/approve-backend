@@ -55,7 +55,8 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	svc := &approval.Service{Repo: &approval.Repository{DB: db}, Fields: fields, Roles: roles, PublicBaseURL: os.Getenv("PUBLIC_BASE_URL")}
+	repo := &approval.Repository{DB: db}
+	svc := &approval.Service{Repo: repo, Fields: fields, Roles: approval.DBRoleResolver{Repo: repo, Fallback: roles}, PublicBaseURL: os.Getenv("PUBLIC_BASE_URL")}
 	go func() {
 		purge := func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

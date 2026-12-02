@@ -57,7 +57,7 @@ func TestPostgresFlow(t *testing.T) {
 	if err = db.PingContext(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"001_approval.sql", "002_form_design.sql"} {
+	for _, name := range []string{"001_approval.sql", "002_form_design.sql", "003_directory_and_node_forms.sql"} {
 		migration, readErr := os.ReadFile(filepath.Join("..", "migrations", name))
 		if readErr != nil {
 			t.Fatal(readErr)
@@ -286,5 +286,49 @@ func TestPostgresFlow(t *testing.T) {
 	d, err = service.Detail(ctx, Principal{ID: 99}, x.ID)
 	if err != nil || d.Instance.SnapshotFormSchema[0].Label != "金额" {
 		t.Fatalf("historic form changed: %+v %v", d.Instance.SnapshotFormSchema, err)
+	}
+	role, err := service.Repo.SaveRole(ctx, Role{Code: "project_lead", Name: "项目负责人", IsActive: true})
+	if err != nil || role.ID == 0 {
+		t.Fatalf("save role: %+v %v", role, err)
+	}
+	user, err := service.Repo.SaveUser(ctx, User{Name: "项目甲", Department: "项目部", IsActive: true, RoleCodes: []string{"project_lead"}})
+	if err != nil || user.ID == 0 {
+		t.Fatalf("save user: %+v %v", user, err)
+	}
+	service.Roles = DBRoleResolver{Repo: service.Repo}
+	project, err := service.SaveTemplate(ctx, Template{Name: "项目申请", BizType: "PROJECT_FORM", Category: "PROJECT", IsActive: true,
+		FormSchema: []Field{{Name: "decision", Label: "申请类型", Type: "radio", Required: true, Options: []string{"立项", "变更"}}, {Name: "teams", Label: "涉及团队", Type: "multi_select", Required: true, Options: []string{"研发", "设计"}}},
+		Nodes:      []Node{{Step: 1, Name: "项目审批", Type: "OR", ApproverType: "ROLE", Targets: []json.RawMessage{raw(`"project_lead"`)}, ConditionLogic: "AND", Conditions: []Condition{{Field: "teams", Op: "contains", Value: "研发"}}, FormSchema: []Field{{Name: "result", Label: "审批结论", Type: "radio", Required: true, Options: []string{"通过", "补充材料"}}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectInstance, err := service.Start(ctx, 99, StartInput{TemplateID: project.ID, BizType: project.BizType, BizID: 101, Title: "项目立项", FormData: map[string]any{"decision": "立项", "teams": []any{"研发"}}})
+	if err != nil || projectInstance.Category != "PROJECT" || len(projectInstance.SnapshotNodes) != 1 || projectInstance.SnapshotNodes[0].Approvers[0].Name != "项目甲" {
+		t.Fatalf("project snapshot: %+v %v", projectInstance, err)
+	}
+	projectTasks, err := service.Repo.ListTasks(ctx, projectInstance.ID)
+	if err != nil || len(projectTasks) != 1 {
+		t.Fatalf("project task: %+v %v", projectTasks, err)
+	}
+	if _, err = service.Act(ctx, &Principal{ID: user.ID}, ActionInput{TaskID: projectTasks[0].ID}, "APPROVED"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("missing node form accepted: %v", err)
+	}
+	approved, err := service.Act(ctx, &Principal{ID: user.ID}, ActionInput{TaskID: projectTasks[0].ID, FormData: map[string]any{"result": "通过"}}, "APPROVED")
+	if err != nil || approved.Instance.Status != "APPROVED" || approved.Tasks[0].ActionData["result"] != "通过" {
+		t.Fatalf("node form result: %+v %v", approved, err)
+	}
+	project.FormSchema[0].Label = "已修改"
+	project.Nodes[0].FormSchema[0].Label = "已修改节点字段"
+	if _, err = service.SaveTemplate(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	old, err := service.Detail(ctx, Principal{ID: 99}, projectInstance.ID)
+	if err != nil || old.Instance.SnapshotFormSchema[0].Label != "申请类型" || old.Instance.SnapshotNodes[0].FormSchema[0].Label != "审批结论" {
+		t.Fatalf("node form snapshot changed: %+v %v", old.Instance, err)
+	}
+	list, err := service.Repo.ListInstances(ctx, InstanceFilter{Category: "PROJECT", Scope: "all", Principal: Principal{ID: 1, Admin: true}})
+	if err != nil || list.Total != 1 || list.Items[0].ApplicantName != "99" {
+		t.Fatalf("category list: %+v %v", list, err)
 	}
 }

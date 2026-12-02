@@ -136,6 +136,9 @@ func fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrConflict):
 		code = 409
 		message = "approval already handled or state changed"
+	case errors.Is(err, ErrUserBusy):
+		code = 409
+		message = "用户仍有待审批任务，请先处理或调整任务"
 	}
 	writeJSON(w, code, map[string]string{"error": message})
 }
@@ -164,6 +167,33 @@ func idParam(r *http.Request) (int64, error) {
 		return 0, ErrInvalid
 	}
 	return id, nil
+}
+func (s *Server) upload(w http.ResponseWriter, r *http.Request, userID int64) {
+	r.Body = http.MaxBytesReader(w, r.Body, 11*1024*1024)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		fail(w, ErrInvalid)
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		fail(w, ErrInvalid)
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 10*1024*1024+1))
+	if err != nil {
+		fail(w, ErrInvalid)
+		return
+	}
+	meta, err := s.Service.UploadAttachment(r.Context(), userID, header.Filename, data)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 201, meta)
 }
 func (s *Server) Routes() http.Handler {
 	m := http.NewServeMux()
@@ -290,6 +320,7 @@ func (s *Server) Routes() http.Handler {
 		var in struct {
 			Name       string  `json:"name"`
 			BizType    string  `json:"biz_type"`
+			Category   string  `json:"category"`
 			Priority   int     `json:"priority"`
 			Nodes      []Node  `json:"nodes"`
 			FormSchema []Field `json:"form_schema"`
@@ -303,7 +334,7 @@ func (s *Server) Routes() http.Handler {
 		if in.IsActive != nil {
 			active = *in.IsActive
 		}
-		t := Template{Name: in.Name, BizType: in.BizType, Priority: in.Priority, Nodes: in.Nodes, FormSchema: in.FormSchema, IsActive: active}
+		t := Template{Name: in.Name, BizType: in.BizType, Category: in.Category, Priority: in.Priority, Nodes: in.Nodes, FormSchema: in.FormSchema, IsActive: active}
 		if r.Method == http.MethodPut {
 			var e error
 			t.ID, e = idParam(r)
@@ -358,31 +389,27 @@ func (s *Server) Routes() http.Handler {
 		if !ok {
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 11*1024*1024)
-		if err := r.ParseMultipartForm(1 << 20); err != nil {
-			fail(w, ErrInvalid)
-			return
-		}
-		if r.MultipartForm != nil {
-			defer r.MultipartForm.RemoveAll()
-		}
-		file, header, err := r.FormFile("file")
-		if err != nil {
-			fail(w, ErrInvalid)
-			return
-		}
-		defer file.Close()
-		data, err := io.ReadAll(io.LimitReader(file, 10*1024*1024+1))
-		if err != nil {
-			fail(w, ErrInvalid)
-			return
-		}
-		meta, err := s.Service.UploadAttachment(r.Context(), p.ID, header.Filename, data)
+		s.upload(w, r, p.ID)
+	})
+	m.HandleFunc("POST /api/approval/quick/{token}/attachments", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		detail, task, err := s.Service.Quick(r.Context(), r.PathValue("token"))
 		if err != nil {
 			fail(w, err)
 			return
 		}
-		writeJSON(w, 201, meta)
+		allowed := false
+		for _, field := range detail.Instance.SnapshotNodes[task.StepOrder-1].FormSchema {
+			if field.Type == "attachment" {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			fail(w, ErrForbidden)
+			return
+		}
+		s.upload(w, r, task.ApproverID)
 	})
 	m.HandleFunc("DELETE /api/approval/attachments/{id}", func(w http.ResponseWriter, r *http.Request) {
 		p, ok := s.auth(w, r)
@@ -507,6 +534,100 @@ func (s *Server) Routes() http.Handler {
 		}
 		writeJSON(w, 200, ts)
 	})
+	m.HandleFunc("GET /api/approval/instances", func(w http.ResponseWriter, r *http.Request) {
+		p, ok := s.auth(w, r)
+		if !ok {
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
+		result, err := s.Service.Repo.ListInstances(r.Context(), InstanceFilter{Category: r.URL.Query().Get("category"), Status: r.URL.Query().Get("status"), Query: r.URL.Query().Get("q"), Scope: r.URL.Query().Get("scope"), Page: page, PageSize: size, Principal: p})
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, result)
+	})
+	m.HandleFunc("GET /api/approval/users", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.admin(w, r); !ok {
+			return
+		}
+		users, err := s.Service.Repo.ListUsers(r.Context())
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, users)
+	})
+	saveUser := func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.admin(w, r); !ok {
+			return
+		}
+		var u User
+		if err := jsonBody(r, &u); err != nil {
+			fail(w, err)
+			return
+		}
+		if r.Method == http.MethodPut {
+			id, err := idParam(r)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			u.ID = id
+		} else if u.ID != 0 {
+			fail(w, ErrInvalid)
+			return
+		}
+		out, err := s.Service.Repo.SaveUser(r.Context(), u)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, out)
+	}
+	m.HandleFunc("POST /api/approval/users", saveUser)
+	m.HandleFunc("PUT /api/approval/users/{id}", saveUser)
+	m.HandleFunc("GET /api/approval/roles", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.admin(w, r); !ok {
+			return
+		}
+		roles, err := s.Service.Repo.ListRoles(r.Context())
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, roles)
+	})
+	saveRole := func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.admin(w, r); !ok {
+			return
+		}
+		var role Role
+		if err := jsonBody(r, &role); err != nil {
+			fail(w, err)
+			return
+		}
+		if r.Method == http.MethodPut {
+			id, err := idParam(r)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			role.ID = id
+		} else if role.ID != 0 {
+			fail(w, ErrInvalid)
+			return
+		}
+		out, err := s.Service.Repo.SaveRole(r.Context(), role)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, out)
+	}
+	m.HandleFunc("POST /api/approval/roles", saveRole)
+	m.HandleFunc("PUT /api/approval/roles/{id}", saveRole)
 	m.HandleFunc("GET /api/approval/quick/{token}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		d, t, e := s.Service.Quick(r.Context(), r.PathValue("token"))

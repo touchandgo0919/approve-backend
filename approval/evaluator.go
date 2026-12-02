@@ -28,7 +28,7 @@ func ValidateFormSchema(fields []Field) error {
 			if len(f.Options) > 0 || f.MaxFiles != 0 || f.MaxSizeMB != 0 {
 				return fmt.Errorf("%w: field %q has invalid options", ErrInvalid, f.Name)
 			}
-		case "select":
+		case "select", "radio", "multi_select":
 			if len(f.Options) == 0 || len(f.Options) > 50 || f.MaxFiles != 0 || f.MaxSizeMB != 0 {
 				return fmt.Errorf("%w: invalid options for %q", ErrInvalid, f.Name)
 			}
@@ -84,7 +84,7 @@ func validFieldValue(f Field, v any) bool {
 		}
 		tm, err := time.Parse("2006-01-02", s)
 		return err == nil && tm.Format("2006-01-02") == s
-	case "select":
+	case "select", "radio":
 		s, ok := v.(string)
 		if !ok {
 			return false
@@ -95,6 +95,23 @@ func validFieldValue(f Field, v any) bool {
 			}
 		}
 		return false
+	case "multi_select":
+		values, ok := stringValues(v)
+		if !ok || len(values) > len(f.Options) {
+			return false
+		}
+		allowed := map[string]bool{}
+		for _, option := range f.Options {
+			allowed[option] = true
+		}
+		seen := map[string]bool{}
+		for _, value := range values {
+			if !allowed[value] || seen[value] {
+				return false
+			}
+			seen[value] = true
+		}
+		return true
 	case "boolean":
 		_, ok := v.(bool)
 		return ok
@@ -127,7 +144,7 @@ func ValidateFormData(fields []Field, form map[string]any) error {
 			if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
 				missing = true
 			}
-			if f.Type == "attachment" {
+			if f.Type == "attachment" || f.Type == "multi_select" {
 				ids, ok := attachmentIDs(v)
 				missing = ok && len(ids) == 0
 			}
@@ -145,6 +162,25 @@ func ValidateFormData(fields []Field, form map[string]any) error {
 		}
 	}
 	return nil
+}
+
+func stringValues(v any) ([]string, bool) {
+	switch values := v.(type) {
+	case []string:
+		return values, true
+	case []any:
+		out := make([]string, 0, len(values))
+		for _, item := range values {
+			s, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 func number(v any) (float64, bool) {
@@ -219,6 +255,17 @@ func evaluateCondition(c Condition, form map[string]any) (bool, error) {
 			}
 		}
 		return false, nil
+	case "contains":
+		values, ok := stringValues(actual)
+		if !ok {
+			return false, fmt.Errorf("%w: contains requires multiple choices", ErrInvalid)
+		}
+		for _, value := range values {
+			if equal(value, c.Value) {
+				return true, nil
+			}
+		}
+		return false, nil
 	default:
 		return false, fmt.Errorf("%w: unsupported operator %q", ErrInvalid, c.Op)
 	}
@@ -270,6 +317,9 @@ func ValidateNodes(nodes []Node, fields []Field) error {
 		if len(n.Conditions) > 20 {
 			return fmt.Errorf("%w: too many conditions", ErrInvalid)
 		}
+		if err := ValidateFormSchema(n.FormSchema); err != nil {
+			return err
+		}
 		for _, raw := range n.Targets {
 			if n.ApproverType == "USER" {
 				var id int64
@@ -291,8 +341,15 @@ func ValidateNodes(nodes []Node, fields []Field) error {
 			if f.Type == "attachment" {
 				return fmt.Errorf("%w: attachment fields cannot be conditions", ErrInvalid)
 			}
+			if f.Type == "multi_select" && c.Op != "contains" {
+				return fmt.Errorf("%w: multiple choices require contains", ErrInvalid)
+			}
 			switch c.Op {
 			case "==", "!=", "in":
+			case "contains":
+				if f.Type != "multi_select" {
+					return fmt.Errorf("%w: contains requires multiple choices", ErrInvalid)
+				}
 			case ">", ">=", "<", "<=":
 				if f.Type != "number" {
 					return fmt.Errorf("%w: field %q is not numeric", ErrInvalid, c.Field)
@@ -319,9 +376,17 @@ func ValidateNodes(nodes []Node, fields []Field) error {
 }
 
 func validConditionValue(f Field, v any) bool {
-	if f.Type == "select" {
-		_, ok := v.(string)
-		return ok
+	if f.Type == "select" || f.Type == "radio" || f.Type == "multi_select" {
+		s, ok := v.(string)
+		if !ok {
+			return false
+		}
+		for _, option := range f.Options {
+			if s == option {
+				return true
+			}
+		}
+		return false
 	}
 	return validFieldValue(f, v)
 }
@@ -380,7 +445,7 @@ func Evaluate(ctx context.Context, nodes []Node, form map[string]any, fields []F
 		if len(approvers) > 100 {
 			return nil, fmt.Errorf("%w: node %q has too many approvers", ErrInvalid, n.Name)
 		}
-		result = append(result, SnapshotNode{Step: len(result) + 1, TemplateStep: n.Step, Name: n.Name, Type: n.Type, Approvers: approvers})
+		result = append(result, SnapshotNode{Step: len(result) + 1, TemplateStep: n.Step, Name: n.Name, Type: n.Type, Approvers: approvers, FormSchema: n.FormSchema})
 	}
 	return result, nil
 }

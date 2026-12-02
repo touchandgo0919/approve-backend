@@ -14,6 +14,7 @@ var (
 	ErrNotFound  = errors.New("not found")
 	ErrConflict  = errors.New("approval state changed")
 	ErrExpired   = errors.New("approval link expired")
+	ErrUserBusy  = errors.New("user has pending approval tasks")
 )
 
 type Condition struct {
@@ -29,6 +30,7 @@ type Node struct {
 	Targets        []json.RawMessage `json:"targets"`
 	ConditionLogic string            `json:"condition_logic"`
 	Conditions     []Condition       `json:"conditions"`
+	FormSchema     []Field           `json:"form_schema,omitempty"`
 }
 type Approver struct {
 	ID   int64  `json:"id"`
@@ -40,6 +42,7 @@ type SnapshotNode struct {
 	Name         string     `json:"name"`
 	Type         string     `json:"type"`
 	Approvers    []Approver `json:"approvers"`
+	FormSchema   []Field    `json:"form_schema,omitempty"`
 }
 type Field struct {
 	Name      string   `json:"name"`
@@ -54,6 +57,7 @@ type Template struct {
 	ID         int64     `json:"id"`
 	Name       string    `json:"name"`
 	BizType    string    `json:"biz_type"`
+	Category   string    `json:"category"`
 	Priority   int       `json:"priority"`
 	Nodes      []Node    `json:"nodes"`
 	FormSchema []Field   `json:"form_schema"`
@@ -65,12 +69,14 @@ type FormDefinition struct {
 	TemplateID int64   `json:"template_id"`
 	Name       string  `json:"name"`
 	BizType    string  `json:"biz_type"`
+	Category   string  `json:"category"`
 	Fields     []Field `json:"fields"`
 }
 type Instance struct {
 	ID                 int64          `json:"id"`
 	TemplateID         int64          `json:"template_id"`
 	BizType            string         `json:"biz_type"`
+	Category           string         `json:"category"`
 	BizID              int64          `json:"biz_id"`
 	Title              string         `json:"title"`
 	ApplicantID        int64          `json:"applicant_id"`
@@ -96,22 +102,56 @@ type Attachment struct {
 	Data       []byte
 }
 type Task struct {
-	ID             int64      `json:"id"`
-	InstanceID     int64      `json:"instance_id"`
-	StepOrder      int        `json:"step_order"`
-	NodeName       string     `json:"node_name"`
-	ApproverID     int64      `json:"approver_id"`
-	Status         string     `json:"status"`
-	Comment        *string    `json:"comment"`
-	HandledAt      *time.Time `json:"handled_at"`
-	CreatedAt      time.Time  `json:"created_at"`
-	TokenExpiresAt *time.Time `json:"token_expires_at,omitempty"`
+	ID             int64          `json:"id"`
+	InstanceID     int64          `json:"instance_id"`
+	StepOrder      int            `json:"step_order"`
+	NodeName       string         `json:"node_name"`
+	ApproverID     int64          `json:"approver_id"`
+	Status         string         `json:"status"`
+	Comment        *string        `json:"comment"`
+	ActionData     map[string]any `json:"action_data"`
+	HandledAt      *time.Time     `json:"handled_at"`
+	CreatedAt      time.Time      `json:"created_at"`
+	TokenExpiresAt *time.Time     `json:"token_expires_at,omitempty"`
 }
 type MyTask struct {
 	Task
 	Title   string `json:"title"`
 	BizType string `json:"biz_type"`
 	BizID   int64  `json:"biz_id"`
+}
+type User struct {
+	ID         int64    `json:"id"`
+	Name       string   `json:"name"`
+	Department string   `json:"department"`
+	Email      string   `json:"email"`
+	IsActive   bool     `json:"is_active"`
+	RoleCodes  []string `json:"role_codes"`
+}
+type Role struct {
+	ID          int64  `json:"id"`
+	Code        string `json:"code"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	IsActive    bool   `json:"is_active"`
+	UserCount   int    `json:"user_count"`
+}
+type InstanceRow struct {
+	ID            int64     `json:"id"`
+	Title         string    `json:"title"`
+	BizType       string    `json:"biz_type"`
+	Category      string    `json:"category"`
+	ApplicantID   int64     `json:"applicant_id"`
+	ApplicantName string    `json:"applicant_name"`
+	CurrentNode   string    `json:"current_node"`
+	Status        string    `json:"status"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+type InstancePage struct {
+	Items    []InstanceRow `json:"items"`
+	Total    int           `json:"total"`
+	Page     int           `json:"page"`
+	PageSize int           `json:"page_size"`
 }
 type Detail struct {
 	Instance    Instance         `json:"instance"`

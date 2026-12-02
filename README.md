@@ -4,7 +4,7 @@ Go + PostgreSQL 通用审批 API。基于线性步骤、节点条件跳过和发
 
 ## 启动
 
-在 PostgreSQL 依次执行 [`migrations/001_approval.sql`](migrations/001_approval.sql) 和 [`migrations/002_form_design.sql`](migrations/002_form_design.sql)，然后设置环境变量并启动。已有数据库只执行尚未应用的 `002_form_design.sql`：
+在 PostgreSQL 依次执行 [`001_approval.sql`](migrations/001_approval.sql)、[`002_form_design.sql`](migrations/002_form_design.sql) 和 [`003_directory_and_node_forms.sql`](migrations/003_directory_and_node_forms.sql)，然后设置环境变量并启动。已有数据库只执行尚未应用的迁移：
 
 ```sh
 export DATABASE_URL='postgres://user:password@localhost:5432/app?sslmode=disable'
@@ -24,7 +24,7 @@ go run ./cmd/server
 | `APP_DEMO_PASSWORD_SHA256` | 可选；启用独立测试管理员登录时填写随机密码的 SHA-256 十六进制摘要 |
 | `APP_COOKIE_SECURE` | 测试登录 Cookie 是否仅走 HTTPS，默认 `true`；本地 HTTP 开发可设为 `false` |
 
-`APP_ROLES_JSON` 示例：`{"dept_manager":[{"id":1001,"name":"张主管"}]}`。新模板的字段定义保存在 `form_schema`，管理端可直接编辑；`APP_FIELDS_JSON` 只为未配置表单的旧模板提供字段兼容。生产系统可替换 `RoleResolver`、`FieldRegistry`，从已有的用户和业务服务读取。
+`APP_ROLES_JSON` 示例：`{"dept_manager":[{"id":1001,"name":"张主管"}]}`。现在可在 `approval_users`、`approval_roles` 和 `approval_user_roles` 中维护审批人及角色成员；数据库角色优先于静态映射。用户目录本身不提供账号密码，独立演示仍只有管理员登录；普通审批人使用快捷链接。生产系统可替换 `Authenticator`、`RoleResolver`，从已有身份服务读取。
 
 ## 鉴权和快捷链接
 
@@ -43,8 +43,12 @@ go run ./cmd/server
 | `POST /api/approval/preview` | 不落库预览实际节点和审批人 |
 | `GET/POST /api/approval/templates` | 列表、创建模板（管理员） |
 | `PUT/DELETE /api/approval/templates/:id` | 修改、停用模板（管理员；停用保留已有实例） |
+| `GET/POST /api/approval/users`、`PUT /users/:id` | 用户目录及角色分配（管理员） |
+| `GET/POST /api/approval/roles`、`PUT /roles/:id` | 角色目录（管理员） |
+| `GET /api/approval/instances?category=FINANCE&status=PENDING&scope=all&page=1` | 分类审批列表；`scope` 支持 `all`、`mine`、`todo` |
 | `POST /api/approval/start` | 创建审批实例与首节点待办 |
 | `POST /api/approval/attachments` | 登录用户上传附件（multipart 字段 `file`） |
+| `POST /api/approval/quick/:token/attachments` | 快捷审批人上传节点表单附件 |
 | `DELETE /api/approval/attachments/:id` | 上传者删除尚未提交的附件 |
 | `GET /api/approval/attachments/:id` | 下载已绑定附件；快捷页在 `X-Approval-Token` 请求头传审批令牌 |
 | `POST /api/approval/approve`、`/reject` | 同意、驳回；登录态或快捷令牌 |
@@ -62,13 +66,13 @@ go run ./cmd/server
 [{"step":1,"name":"主管审批","type":"OR","approver_type":"ROLE","targets":["dept_manager"],"condition_logic":"AND","conditions":[]},{"step":2,"name":"财务终审","type":"AND","approver_type":"USER","targets":[1001,1002],"condition_logic":"AND","conditions":[{"field":"amount","op":">=","value":5000}]}]
 ```
 
-模板的 `form_schema` 是字段数组，支持 `string`、`textarea`、`number`、`select`、`date`、`boolean`、`attachment`。每个字段有稳定的 `name`、显示用 `label` 与 `required`；下拉字段使用 `options`；附件字段使用 `max_files`（1–10）和 `max_size_mb`（1–10）。例如：
+模板的 `form_schema` 是发起表单字段数组；节点也可设置自己的 `form_schema`，在审批人同意时填写并存入任务的 `action_data`。支持 `string`、`textarea`、`number`、`select`、`radio`、`multi_select`、`date`、`boolean`、`attachment`。每个字段有稳定的 `name`、显示用 `label` 与 `required`；选项字段使用 `options`；附件字段使用 `max_files`（1–10）和 `max_size_mb`（1–10）。例如：
 
 ```json
 [{"name":"amount","label":"申请金额","type":"number","required":true},{"name":"category","label":"类别","type":"select","required":true,"options":["hardware","travel"]},{"name":"receipt","label":"票据","type":"attachment","required":true,"max_files":3,"max_size_mb":10}]
 ```
 
-数字字段可在节点条件中设置 `>= 5000` 等阈值。多个条件由节点的 `condition_logic` 合并；满足条件时进入该节点，否则跳过，后续节点仍按顺序判断。审批发起时会验证必填项、字段类型和附件归属，并把实际节点及表单结构分别写入 `snapshot_nodes`、`snapshot_form_schema`，之后修改模板不会更改历史审批单。
+数字字段可在节点条件中设置 `>= 5000` 等阈值；多选字段使用 `contains` 判断选中值。多个条件由节点的 `condition_logic` 合并；满足条件时进入该节点，否则跳过，后续节点仍按顺序判断。条件只读取发起表单，在发起时决定路径；节点表单不反向改变路径。发起时固化分类、实际节点及两类表单结构，之后修改模板不会更改历史审批单。
 
 附件单文件最高 10 MB。上传后 24 小时内须随审批单提交；未提交附件会由服务每 6 小时清理。附件字节保存在独立的 `approval_attachments` 表中，下载需要申请人、相关审批人、管理员身份或当前有效的快捷审批令牌；网页下载时令牌只放请求头，不进入 URL。
 
@@ -78,7 +82,7 @@ go run ./cmd/server
 {"template_id":1,"biz_type":"EXPENSE","biz_id":42,"title":"设备报销","form_data":{"amount":6200,"category":"hardware","receipt":["<上传接口返回的附件ID>"]}}
 ```
 
-条件支持 `==`、`!=`、`>`、`>=`、`<`、`<=`、`in`。数值统一比较为 `float64`。同一业务类型按启用模板的优先级降序、ID 升序匹配；条件不满足的节点不进入快照。全部跳过时实例直接通过。或签一人通过即跳过同节点其他待办；会签需全员通过；驳回立即结束。
+条件支持 `==`、`!=`、`>`、`>=`、`<`、`<=`、`in`、多选字段专用的 `contains`。数值统一比较为 `float64`。同一业务类型按启用模板的优先级降序、ID 升序匹配；条件不满足的节点不进入快照。全部跳过时实例直接通过。或签一人通过即跳过同节点其他待办；会签需全员通过；驳回立即结束。节点表单的必填校验在同意时执行，驳回无需填写。
 
 状态变为 `APPROVED`、`REJECTED`、`CANCELED` 时，`ApprovalCallback.OnStatusChange(ctx, tx, instance)` 在审批事务内执行，失败则整体回滚。实现时应使用传入的 `tx` 更新同一数据库中的业务单据，不要在事务内调用外部网络。`Notifier.Pending` 在提交后执行，默认空实现。
 
@@ -90,4 +94,4 @@ go vet ./...
 TEST_DATABASE_URL='postgres://user:password@localhost:5432/testdb?sslmode=disable' go test -run TestPostgresFlow -v ./approval
 ```
 
-集成测试使用独立 schema，测试结束后删除该 schema。覆盖两次 SQL 迁移、或签、会签、条件阈值、必填校验、附件上传与访问控制、表单快照、驳回、撤回、令牌刷新和待办查询。
+集成测试使用独立 schema，测试结束后删除该 schema。覆盖三次 SQL 迁移、或签、会签、条件阈值、必填校验、附件上传与访问控制、表单快照、用户角色、节点表单、分类列表、驳回、撤回和令牌刷新。
