@@ -21,6 +21,8 @@ go run ./cmd/server
 | `LISTEN_ADDR` | API 监听地址，默认 `:8080` |
 | `APP_ROLES_JSON` | 可选，角色到审批人数组的静态映射 |
 | `APP_FIELDS_JSON` | 可选，业务类型到条件字段白名单的静态映射 |
+| `APP_DEMO_PASSWORD_SHA256` | 可选；启用独立测试管理员登录时填写随机密码的 SHA-256 十六进制摘要 |
+| `APP_COOKIE_SECURE` | 测试登录 Cookie 是否仅走 HTTPS，默认 `true`；本地 HTTP 开发可设为 `false` |
 
 `APP_ROLES_JSON` 示例：`{"dept_manager":[{"id":1001,"name":"张主管"}]}`。`APP_FIELDS_JSON` 示例：`{"EXPENSE":[{"name":"amount","label":"金额","type":"number"}]}`，字段类型支持 `number`、`string`、`boolean`。生产系统可替换 `RoleResolver`、`FieldRegistry`，从已有的用户和业务服务读取。
 
@@ -29,6 +31,8 @@ go run ./cmd/server
 除 `GET /api/approval/quick/:token` 及携带 `action_token` 的同意/驳回外，接口要求 Bearer 身份。示例 `HMACAuth` 接受 HS256 JWT，包含数字字符串 `sub`、Unix 秒时间戳 `exp`；模板管理需要 `admin:true`。可替换 `Authenticator` 接入主系统现有 session/JWT。发起人 ID 由服务端登录态取得，不接受请求体指定。
 
 每个待办使用密码学随机令牌。数据库 `action_token` 列仅保存 SHA-256 摘要；令牌有效期 48 小时，刷新后旧令牌立即失效，处理、跳过或撤回后令牌作废。生产环境必须使用 HTTPS。`form_data` 是会展示给链接持有者的表单摘要，勿传原始敏感数据。
+
+独立测试部署可设置 `APP_DEMO_PASSWORD_SHA256`，启用 `POST /api/approval/session`。提交原始测试密码后，API 签发 8 小时有效的 HttpOnly、SameSite=Lax Cookie，身份是管理员 ID 1；`GET /session` 读取当前身份，`DELETE /session` 退出。此模式只应配合高熵随机密码用于独立测试，正式接入业务时应移除该环境变量并改用主系统的 `Authenticator`。Oracle AMD-2 的部署文件见 [`deploy/`](deploy/README.md)。
 
 ## API
 
@@ -45,6 +49,8 @@ go run ./cmd/server
 | `GET /api/approval/instances/:id` | 实例及审批记录 |
 | `GET /api/approval/my-tasks` | 当前用户待办 |
 | `GET /api/approval/quick/:token` | 免登读取待办摘要及历史 |
+| `GET /api/approval/health` | 数据库就绪检查 |
+| `GET/POST/DELETE /api/approval/session` | 独立测试登录、读取身份、退出 |
 
 示例模板节点：
 

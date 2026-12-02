@@ -166,8 +166,11 @@ func idParam(r *http.Request) (int64, error) {
 func (s *Server) Routes() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /api/approval/health", func(w http.ResponseWriter, r *http.Request) {
-		if s.Service == nil || s.Service.Repo == nil || s.Service.Repo.DB.PingContext(r.Context()) != nil { writeJSON(w,http.StatusServiceUnavailable,map[string]string{"status":"unavailable"});return }
-		writeJSON(w,200,map[string]string{"status":"ok"})
+		if s.Service == nil || s.Service.Repo == nil || s.Service.Repo.DB.PingContext(r.Context()) != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"status": "ok"})
 	})
 	m.HandleFunc("GET /api/approval/session", func(w http.ResponseWriter, r *http.Request) {
 		p, ok := s.auth(w, r)
