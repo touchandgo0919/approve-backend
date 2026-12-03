@@ -57,7 +57,7 @@ func TestPostgresFlow(t *testing.T) {
 	if err = db.PingContext(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"001_approval.sql", "002_form_design.sql", "003_directory_and_node_forms.sql"} {
+	for _, name := range []string{"001_approval.sql", "002_form_design.sql", "003_directory_and_node_forms.sql", "004_dingtalk_identity.sql"} {
 		migration, readErr := os.ReadFile(filepath.Join("..", "migrations", name))
 		if readErr != nil {
 			t.Fatal(readErr)
@@ -68,6 +68,15 @@ func TestPostgresFlow(t *testing.T) {
 	}
 	callback := &recordingCallback{}
 	service := &Service{Repo: &Repository{DB: db}, Fields: StaticFields{"TEST": {{Name: "amount", Type: "number"}}, "TEST_ALL_SKIP": {{Name: "amount", Type: "number"}}}, Callback: callback, PublicBaseURL: "https://example.test"}
+	if err := service.Repo.BindDingTalk(ctx, 1, "test-union-1"); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := service.Repo.DingTalkPrincipal(ctx, "test-union-1"); err != nil || p.ID != 1 || !p.Admin {
+		t.Fatalf("dingtalk lookup: %+v %v", p, err)
+	}
+	if err := service.Repo.BindDingTalk(ctx, 1001, "test-union-1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate dingtalk identity: %v", err)
+	}
 	template := Template{Name: "test", BizType: "TEST", IsActive: true, Nodes: []Node{
 		{Step: 1, Name: "OR", Type: "OR", ApproverType: "USER", Targets: []json.RawMessage{raw("1"), raw("2")}, ConditionLogic: "AND"},
 		{Step: 2, Name: "AND", Type: "AND", ApproverType: "USER", Targets: []json.RawMessage{raw("3"), raw("4")}, ConditionLogic: "AND", Conditions: []Condition{{Field: "amount", Op: ">=", Value: 5000}}},

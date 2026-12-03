@@ -82,6 +82,7 @@ type Server struct {
 	Auth             Authenticator
 	DemoPasswordHash []byte
 	CookieSecure     bool
+	DingTalk         *DingTalkOAuth
 }
 
 func (s *Server) principal(r *http.Request) (Principal, error) {
@@ -197,6 +198,7 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request, userID int64) {
 }
 func (s *Server) Routes() http.Handler {
 	m := http.NewServeMux()
+	s.dingTalkRoutes(m)
 	m.HandleFunc("GET /api/approval/health", func(w http.ResponseWriter, r *http.Request) {
 		if s.Service == nil || s.Service.Repo == nil || s.Service.Repo.DB.PingContext(r.Context()) != nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})

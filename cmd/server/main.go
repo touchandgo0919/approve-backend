@@ -82,6 +82,13 @@ func main() {
 		}
 	}
 	server.CookieSecure = os.Getenv("APP_COOKIE_SECURE") != "false"
+	dingTalk := &approval.DingTalkOAuth{ClientID: os.Getenv("APP_DINGTALK_CLIENT_ID"), ClientSecret: os.Getenv("APP_DINGTALK_CLIENT_SECRET"), CorpID: os.Getenv("APP_DINGTALK_CORP_ID"), RedirectURI: os.Getenv("APP_DINGTALK_REDIRECT_URI")}
+	if dingTalk.ClientID != "" || dingTalk.ClientSecret != "" || dingTalk.CorpID != "" || dingTalk.RedirectURI != "" {
+		if dingTalk.ClientID == "" || dingTalk.ClientSecret == "" || dingTalk.CorpID == "" || dingTalk.RedirectURI == "" {
+			log.Fatal("all APP_DINGTALK_* settings are required when DingTalk login is enabled")
+		}
+		server.DingTalk = dingTalk
+	}
 	addr := os.Getenv("LISTEN_ADDR")
 	if addr == "" {
 		addr = ":8080"

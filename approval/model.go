@@ -121,12 +121,13 @@ type MyTask struct {
 	BizID   int64  `json:"biz_id"`
 }
 type User struct {
-	ID         int64    `json:"id"`
-	Name       string   `json:"name"`
-	Department string   `json:"department"`
-	Email      string   `json:"email"`
-	IsActive   bool     `json:"is_active"`
-	RoleCodes  []string `json:"role_codes"`
+	ID              int64    `json:"id"`
+	Name            string   `json:"name"`
+	Department      string   `json:"department"`
+	Email           string   `json:"email"`
+	DingTalkUnionID string   `json:"dingtalk_union_id"`
+	IsActive        bool     `json:"is_active"`
+	RoleCodes       []string `json:"role_codes"`
 }
 type Role struct {
 	ID          int64  `json:"id"`

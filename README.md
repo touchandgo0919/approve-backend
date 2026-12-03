@@ -1,10 +1,10 @@
 # approve-backend
 
-Go + PostgreSQL 通用审批 API。基于线性步骤、节点条件跳过和发起时快照。核心代码按 `approval/http.go`（Handler）、`approval/service.go`（Service）、`approval/repository.go`（Repository）分层。无第三方 IM 依赖。
+Go + PostgreSQL 通用审批 API。基于线性步骤、节点条件跳过和发起时快照。核心代码按 `approval/http.go`（Handler）、`approval/service.go`（Service）、`approval/repository.go`（Repository）分层。审批能力不依赖第三方 IM；可选钉钉网页登录。
 
 ## 启动
 
-在 PostgreSQL 依次执行 [`001_approval.sql`](migrations/001_approval.sql)、[`002_form_design.sql`](migrations/002_form_design.sql) 和 [`003_directory_and_node_forms.sql`](migrations/003_directory_and_node_forms.sql)，然后设置环境变量并启动。已有数据库只执行尚未应用的迁移：
+在 PostgreSQL 依次执行 [`001_approval.sql`](migrations/001_approval.sql)、[`002_form_design.sql`](migrations/002_form_design.sql)、[`003_directory_and_node_forms.sql`](migrations/003_directory_and_node_forms.sql) 和 [`004_dingtalk_identity.sql`](migrations/004_dingtalk_identity.sql)，然后设置环境变量并启动。已有数据库只执行尚未应用的迁移：
 
 ```sh
 export DATABASE_URL='postgres://user:password@localhost:5432/app?sslmode=disable'
@@ -23,8 +23,19 @@ go run ./cmd/server
 | `APP_FIELDS_JSON` | 可选，业务类型到条件字段白名单的静态映射 |
 | `APP_DEMO_PASSWORD_SHA256` | 可选；启用独立测试管理员登录时填写随机密码的 SHA-256 十六进制摘要 |
 | `APP_COOKIE_SECURE` | 测试登录 Cookie 是否仅走 HTTPS，默认 `true`；本地 HTTP 开发可设为 `false` |
+| `APP_DINGTALK_CLIENT_ID`、`APP_DINGTALK_CLIENT_SECRET` | 钉钉应用凭证；只放服务端环境变量 |
+| `APP_DINGTALK_CORP_ID` | 允许登录的钉钉组织 ID；登录时强制校验 |
+| `APP_DINGTALK_REDIRECT_URI` | 在钉钉开发者后台登记的完整回调地址，例如 `https://approve.zhaojianing.com/dingtalk-callback.html` |
 
-`APP_ROLES_JSON` 示例：`{"dept_manager":[{"id":1001,"name":"张主管"}]}`。现在可在 `approval_users`、`approval_roles` 和 `approval_user_roles` 中维护审批人及角色成员；数据库角色优先于静态映射。用户目录本身不提供账号密码，独立演示仍只有管理员登录；普通审批人使用快捷链接。生产系统可替换 `Authenticator`、`RoleResolver`，从已有身份服务读取。
+`APP_ROLES_JSON` 示例：`{"dept_manager":[{"id":1001,"name":"张主管"}]}`。现在可在 `approval_users`、`approval_roles` 和 `approval_user_roles` 中维护审批人及角色成员；数据库角色优先于静态映射。用户目录本身不提供账号密码；可用可选钉钉网页登录或免登快捷链接。生产系统可替换 `Authenticator`、`RoleResolver`，从已有身份服务读取。
+
+## 钉钉网页登录
+
+1. 在[钉钉开发者后台](https://open.dingtalk.com/)创建应用，取得 Client ID、Client Secret 和目标组织 Corp ID。在应用的安全设置中登记重定向 URL `https://approve.zhaojianing.com/dingtalk-callback.html`，申请个人委托权限 `Contact.User.Read`。
+2. 执行 `004_dingtalk_identity.sql`，设置上述四个 `APP_DINGTALK_*` 环境变量并重启 API。四项必须同时设置；未设置时原有登录方式继续可用。
+3. 已登录的审批用户点页头“绑定钉钉”并完成钉钉授权，之后可以从登录页点“钉钉登录”。管理员也可在用户管理里填写已核实的钉钉 Union ID。一个 Union ID 只允许绑定一个本地用户；未绑定或停用的用户不能通过钉钉登录。
+
+前端的独立 [`dingtalk-login.html`](https://github.com/touchandgo0919/approve-frontend/blob/main/public/dingtalk-login.html) 发起跳转；钉钉返回 `dingtalk-callback.html?authCode=...&state=...` 后，页面立即清除地址栏参数并将授权码提交给同源 API。API 校验随机 `state`、10 分钟有效期和 Corp ID，服务端换取用户身份，按 Union ID 查本地用户并签发 8 小时登录 Cookie，最后返回发起前页面。Client Secret 和用户 Access Token 不进入 HTML；回调页面关闭 Nginx 访问日志。当前钉钉接口依据[钉钉浏览器授权流程](https://open-dingtalk.github.io/developerpedia/docs/develop/permission/token/browser/get_user_app_token_browser/)实现。
 
 ## 鉴权和快捷链接
 
@@ -59,6 +70,9 @@ go run ./cmd/server
 | `GET /api/approval/quick/:token` | 免登读取待办摘要及历史 |
 | `GET /api/approval/health` | 数据库就绪检查 |
 | `GET/POST/DELETE /api/approval/session` | 独立测试登录、读取身份、退出 |
+| `GET /api/approval/dingtalk/config` | 查询钉钉网页登录是否已配置 |
+| `POST /api/approval/dingtalk/start` | 创建授权跳转与状态 Cookie；`mode=bind` 需已登录 |
+| `POST /api/approval/dingtalk/callback` | 校验 `auth_code`/`state`，完成绑定或登录 |
 
 示例模板节点：
 
@@ -94,4 +108,4 @@ go vet ./...
 TEST_DATABASE_URL='postgres://user:password@localhost:5432/testdb?sslmode=disable' go test -run TestPostgresFlow -v ./approval
 ```
 
-集成测试使用独立 schema，测试结束后删除该 schema。覆盖三次 SQL 迁移、或签、会签、条件阈值、必填校验、附件上传与访问控制、表单快照、用户角色、节点表单、分类列表、驳回、撤回和令牌刷新。
+集成测试使用独立 schema，测试结束后删除该 schema。覆盖四次 SQL 迁移、或签、会签、条件阈值、必填校验、附件上传与访问控制、表单快照、用户角色、钉钉身份唯一绑定、节点表单、分类列表、驳回、撤回和令牌刷新。

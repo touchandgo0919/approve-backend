@@ -50,7 +50,7 @@ func (r DBRoleResolver) ResolveRole(ctx context.Context, code string) ([]Approve
 }
 
 func (r *Repository) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := r.DB.QueryContext(ctx, `SELECT id,name,department,email,is_active FROM approval_users ORDER BY id LIMIT 1000`)
+	rows, err := r.DB.QueryContext(ctx, `SELECT id,name,department,email,dingtalk_union_id,is_active FROM approval_users ORDER BY id LIMIT 1000`)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +59,7 @@ func (r *Repository) ListUsers(ctx context.Context) ([]User, error) {
 	byID := map[int64]*User{}
 	for rows.Next() {
 		var u User
-		if err = rows.Scan(&u.ID, &u.Name, &u.Department, &u.Email, &u.IsActive); err != nil {
+		if err = rows.Scan(&u.ID, &u.Name, &u.Department, &u.Email, &u.DingTalkUnionID, &u.IsActive); err != nil {
 			return nil, err
 		}
 		u.RoleCodes = []string{}
@@ -111,7 +111,7 @@ func (r *Repository) ApproverNames(ctx context.Context, ids []int64) (map[int64]
 }
 
 func (r *Repository) SaveUser(ctx context.Context, u User) (User, error) {
-	if strings.TrimSpace(u.Name) == "" || len([]rune(u.Name)) > 100 || len([]rune(u.Department)) > 100 || len(u.Email) > 200 {
+	if strings.TrimSpace(u.Name) == "" || len([]rune(u.Name)) > 100 || len([]rune(u.Department)) > 100 || len(u.Email) > 200 || len(u.DingTalkUnionID) > 128 || strings.TrimSpace(u.DingTalkUnionID) != u.DingTalkUnionID {
 		return User{}, ErrInvalid
 	}
 	if u.Email != "" && (!strings.Contains(u.Email, "@") || strings.ContainsAny(u.Email, " \t\n")) {
@@ -132,10 +132,10 @@ func (r *Repository) SaveUser(ctx context.Context, u User) (User, error) {
 		}
 	}
 	if u.ID == 0 {
-		err = tx.QueryRowContext(ctx, `INSERT INTO approval_users(name,department,email,is_active) VALUES($1,$2,$3,$4) RETURNING id`, strings.TrimSpace(u.Name), strings.TrimSpace(u.Department), strings.TrimSpace(u.Email), u.IsActive).Scan(&u.ID)
+		err = tx.QueryRowContext(ctx, `INSERT INTO approval_users(name,department,email,dingtalk_union_id,is_active) VALUES($1,$2,$3,$4,$5) RETURNING id`, strings.TrimSpace(u.Name), strings.TrimSpace(u.Department), strings.TrimSpace(u.Email), u.DingTalkUnionID, u.IsActive).Scan(&u.ID)
 	} else {
 		var result sql.Result
-		result, err = tx.ExecContext(ctx, `UPDATE approval_users SET name=$2,department=$3,email=$4,is_active=$5,updated_at=now() WHERE id=$1`, u.ID, strings.TrimSpace(u.Name), strings.TrimSpace(u.Department), strings.TrimSpace(u.Email), u.IsActive)
+		result, err = tx.ExecContext(ctx, `UPDATE approval_users SET name=$2,department=$3,email=$4,dingtalk_union_id=$5,is_active=$6,updated_at=now() WHERE id=$1`, u.ID, strings.TrimSpace(u.Name), strings.TrimSpace(u.Department), strings.TrimSpace(u.Email), u.DingTalkUnionID, u.IsActive)
 		if err == nil {
 			var n int64
 			n, err = result.RowsAffected()
