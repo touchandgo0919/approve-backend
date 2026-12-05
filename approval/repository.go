@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 type Repository struct{ DB *sql.DB }
@@ -15,21 +17,24 @@ type queryer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func decodeTemplate(row *sql.Row) (Template, error) {
+func decodeTemplate(row interface{ Scan(...any) error }) (Template, error) {
 	var t Template
-	var raw, form []byte
-	err := row.Scan(&t.ID, &t.Name, &t.BizType, &t.Category, &t.Priority, &raw, &form, &t.IsActive, &t.CreatedAt, &t.UpdatedAt)
+	var raw, form, permission []byte
+	err := row.Scan(&t.ID, &t.Name, &t.BizType, &t.Category, &t.Priority, &raw, &form, &permission, &t.IsActive, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return t, err
 	}
 	if err = json.Unmarshal(raw, &t.Nodes); err != nil {
 		return t, err
 	}
-	err = json.Unmarshal(form, &t.FormSchema)
+	if err = json.Unmarshal(form, &t.FormSchema); err != nil {
+		return t, err
+	}
+	err = json.Unmarshal(permission, &t.Permission)
 	return t, err
 }
 
-const templateCols = "id,name,biz_type,category,priority,nodes,form_schema,is_active,created_at,updated_at"
+const templateCols = "id,name,biz_type,category,priority,nodes,form_schema,permission_config,is_active,created_at,updated_at"
 
 func (r *Repository) MatchTemplate(ctx context.Context, q queryer, biz string) (Template, error) {
 	return decodeTemplate(q.QueryRowContext(ctx, "SELECT "+templateCols+" FROM approval_templates WHERE biz_type=$1 AND is_active ORDER BY priority DESC,id ASC LIMIT 1", biz))
@@ -42,16 +47,9 @@ func (r *Repository) ListTemplates(ctx context.Context) ([]Template, error) {
 	defer rows.Close()
 	out := []Template{}
 	for rows.Next() {
-		var t Template
-		var raw, form []byte
-		if err = rows.Scan(&t.ID, &t.Name, &t.BizType, &t.Category, &t.Priority, &raw, &form, &t.IsActive, &t.CreatedAt, &t.UpdatedAt); err != nil {
-			return nil, err
-		}
-		if err = json.Unmarshal(raw, &t.Nodes); err != nil {
-			return nil, err
-		}
-		if err = json.Unmarshal(form, &t.FormSchema); err != nil {
-			return nil, err
+		t, scanErr := decodeTemplate(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, t)
 	}
@@ -69,10 +67,14 @@ func (r *Repository) SaveTemplate(ctx context.Context, t Template) (Template, er
 	if err != nil {
 		return t, err
 	}
-	if t.ID == 0 {
-		return decodeTemplate(r.DB.QueryRowContext(ctx, "INSERT INTO approval_templates(name,biz_type,category,priority,nodes,form_schema,is_active) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING "+templateCols, t.Name, t.BizType, t.Category, t.Priority, raw, form, t.IsActive))
+	permission, err := json.Marshal(t.Permission)
+	if err != nil {
+		return t, err
 	}
-	out, err := decodeTemplate(r.DB.QueryRowContext(ctx, "UPDATE approval_templates SET name=$2,biz_type=$3,category=$4,priority=$5,nodes=$6,form_schema=$7,is_active=$8,updated_at=now() WHERE id=$1 RETURNING "+templateCols, t.ID, t.Name, t.BizType, t.Category, t.Priority, raw, form, t.IsActive))
+	if t.ID == 0 {
+		return decodeTemplate(r.DB.QueryRowContext(ctx, "INSERT INTO approval_templates(name,biz_type,category,priority,nodes,form_schema,permission_config,is_active) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING "+templateCols, t.Name, t.BizType, t.Category, t.Priority, raw, form, permission, t.IsActive))
+	}
+	out, err := decodeTemplate(r.DB.QueryRowContext(ctx, "UPDATE approval_templates SET name=$2,biz_type=$3,category=$4,priority=$5,nodes=$6,form_schema=$7,permission_config=$8,is_active=$9,updated_at=now() WHERE id=$1 RETURNING "+templateCols, t.ID, t.Name, t.BizType, t.Category, t.Priority, raw, form, permission, t.IsActive))
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, ErrNotFound
 	}
@@ -86,23 +88,66 @@ func (r *Repository) ListActiveForms(ctx context.Context) ([]Template, error) {
 	}
 	defer rows.Close()
 	out := []Template{}
-	seen := map[string]bool{}
 	for rows.Next() {
-		var t Template
-		var nodes, form []byte
-		if err = rows.Scan(&t.ID, &t.Name, &t.BizType, &t.Category, &t.Priority, &nodes, &form, &t.IsActive, &t.CreatedAt, &t.UpdatedAt); err != nil {
-			return nil, err
+		t, scanErr := decodeTemplate(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		if seen[t.BizType] {
-			continue
-		}
-		if err = json.Unmarshal(form, &t.FormSchema); err != nil {
-			return nil, err
-		}
-		seen[t.BizType] = true
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+func (r *Repository) MatchTemplateFor(ctx context.Context, q queryer, biz string, principal Principal) (Template, error) {
+	rows, err := q.QueryContext(ctx, "SELECT "+templateCols+" FROM approval_templates WHERE biz_type=$1 AND is_active ORDER BY priority DESC,id ASC", biz)
+	if err != nil {
+		return Template{}, err
+	}
+	candidates := []Template{}
+	for rows.Next() {
+		t, err := decodeTemplate(rows)
+		if err != nil {
+			rows.Close()
+			return Template{}, err
+		}
+		candidates = append(candidates, t)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return Template{}, err
+	}
+	for _, t := range candidates {
+		allowed, err := r.CanInitiate(ctx, q, principal, t.Permission)
+		if err != nil {
+			return Template{}, err
+		}
+		if allowed {
+			return t, nil
+		}
+	}
+	if len(candidates) > 0 {
+		return Template{}, ErrForbidden
+	}
+	return Template{}, ErrNotFound
+}
+
+func (r *Repository) CanInitiate(ctx context.Context, q queryer, principal Principal, permission InitiationPermission) (bool, error) {
+	if principal.Admin || permission.Mode == "" || permission.Mode == "ALL" {
+		return true, nil
+	}
+	if permission.Mode != "RESTRICTED" || principal.ID <= 0 {
+		return false, nil
+	}
+	var allowed bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM approval_users u WHERE u.id=$1 AND u.is_active AND
+		(u.id=ANY($2::bigint[]) OR EXISTS (
+			SELECT 1 FROM approval_user_roles ur JOIN approval_roles r ON r.id=ur.role_id
+			WHERE ur.user_id=u.id AND r.is_active AND r.code=ANY($3::text[])
+		))
+	)`, principal.ID, pq.Array(permission.UserIDs), pq.Array(permission.RoleCodes)).Scan(&allowed)
+	return allowed, err
 }
 func (r *Repository) DeactivateTemplate(ctx context.Context, id int64) error {
 	result, err := r.DB.ExecContext(ctx, "UPDATE approval_templates SET is_active=false,updated_at=now() WHERE id=$1", id)

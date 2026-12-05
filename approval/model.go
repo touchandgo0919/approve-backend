@@ -53,17 +53,26 @@ type Field struct {
 	MaxFiles  int      `json:"max_files,omitempty"`
 	MaxSizeMB int      `json:"max_size_mb,omitempty"`
 }
+
+// InitiationPermission limits who may see and start an active template.
+// Admins always retain access. Existing templates default to ALL.
+type InitiationPermission struct {
+	Mode      string   `json:"mode"`
+	UserIDs   []int64  `json:"user_ids"`
+	RoleCodes []string `json:"role_codes"`
+}
 type Template struct {
-	ID         int64     `json:"id"`
-	Name       string    `json:"name"`
-	BizType    string    `json:"biz_type"`
-	Category   string    `json:"category"`
-	Priority   int       `json:"priority"`
-	Nodes      []Node    `json:"nodes"`
-	FormSchema []Field   `json:"form_schema"`
-	IsActive   bool      `json:"is_active"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID         int64                `json:"id"`
+	Name       string               `json:"name"`
+	BizType    string               `json:"biz_type"`
+	Category   string               `json:"category"`
+	Priority   int                  `json:"priority"`
+	Nodes      []Node               `json:"nodes"`
+	FormSchema []Field              `json:"form_schema"`
+	Permission InitiationPermission `json:"permission_config"`
+	IsActive   bool                 `json:"is_active"`
+	CreatedAt  time.Time            `json:"created_at"`
+	UpdatedAt  time.Time            `json:"updated_at"`
 }
 type FormDefinition struct {
 	TemplateID int64   `json:"template_id"`

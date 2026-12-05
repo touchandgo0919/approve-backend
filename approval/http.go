@@ -252,21 +252,23 @@ func (s *Server) Routes() http.Handler {
 		writeJSON(w, 200, map[string]bool{"logged_out": true})
 	})
 	m.HandleFunc("GET /api/approval/fields", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.auth(w, r); !ok {
+		p, ok := s.auth(w, r)
+		if !ok {
 			return
 		}
-		f, e := s.Service.FieldsFor(r.Context(), r.URL.Query().Get("biz_type"))
+		form, e := s.Service.FormForPrincipal(r.Context(), r.URL.Query().Get("biz_type"), p)
 		if e != nil {
 			fail(w, e)
 			return
 		}
-		writeJSON(w, 200, f)
+		writeJSON(w, 200, form.Fields)
 	})
 	m.HandleFunc("GET /api/approval/forms", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.auth(w, r); !ok {
+		p, ok := s.auth(w, r)
+		if !ok {
 			return
 		}
-		forms, err := s.Service.ListForms(r.Context())
+		forms, err := s.Service.ListFormsFor(r.Context(), p)
 		if err != nil {
 			fail(w, err)
 			return
@@ -274,10 +276,11 @@ func (s *Server) Routes() http.Handler {
 		writeJSON(w, 200, forms)
 	})
 	m.HandleFunc("GET /api/approval/form", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.auth(w, r); !ok {
+		p, ok := s.auth(w, r)
+		if !ok {
 			return
 		}
-		form, err := s.Service.FormFor(r.Context(), r.URL.Query().Get("biz_type"))
+		form, err := s.Service.FormForPrincipal(r.Context(), r.URL.Query().Get("biz_type"), p)
 		if err != nil {
 			fail(w, err)
 			return
@@ -285,7 +288,8 @@ func (s *Server) Routes() http.Handler {
 		writeJSON(w, 200, form)
 	})
 	m.HandleFunc("POST /api/approval/preview", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.auth(w, r); !ok {
+		p, ok := s.auth(w, r)
+		if !ok {
 			return
 		}
 		var in struct {
@@ -297,7 +301,7 @@ func (s *Server) Routes() http.Handler {
 			fail(w, e)
 			return
 		}
-		nodes, e := s.Service.PreviewWithTemplate(r.Context(), in.BizType, in.TemplateID, in.FormData)
+		nodes, e := s.Service.PreviewWithTemplateFor(r.Context(), p, in.BizType, in.TemplateID, in.FormData)
 		if e != nil {
 			fail(w, e)
 			return
@@ -320,13 +324,14 @@ func (s *Server) Routes() http.Handler {
 			return
 		}
 		var in struct {
-			Name       string  `json:"name"`
-			BizType    string  `json:"biz_type"`
-			Category   string  `json:"category"`
-			Priority   int     `json:"priority"`
-			Nodes      []Node  `json:"nodes"`
-			FormSchema []Field `json:"form_schema"`
-			IsActive   *bool   `json:"is_active"`
+			Name       string               `json:"name"`
+			BizType    string               `json:"biz_type"`
+			Category   string               `json:"category"`
+			Priority   int                  `json:"priority"`
+			Nodes      []Node               `json:"nodes"`
+			FormSchema []Field              `json:"form_schema"`
+			Permission InitiationPermission `json:"permission_config"`
+			IsActive   *bool                `json:"is_active"`
 		}
 		if e := jsonBody(r, &in); e != nil {
 			fail(w, e)
@@ -336,7 +341,7 @@ func (s *Server) Routes() http.Handler {
 		if in.IsActive != nil {
 			active = *in.IsActive
 		}
-		t := Template{Name: in.Name, BizType: in.BizType, Category: in.Category, Priority: in.Priority, Nodes: in.Nodes, FormSchema: in.FormSchema, IsActive: active}
+		t := Template{Name: in.Name, BizType: in.BizType, Category: in.Category, Priority: in.Priority, Nodes: in.Nodes, FormSchema: in.FormSchema, Permission: in.Permission, IsActive: active}
 		if r.Method == http.MethodPut {
 			var e error
 			t.ID, e = idParam(r)
@@ -379,7 +384,7 @@ func (s *Server) Routes() http.Handler {
 			fail(w, e)
 			return
 		}
-		x, e := s.Service.Start(r.Context(), p.ID, in)
+		x, e := s.Service.StartAs(r.Context(), p, in)
 		if e != nil {
 			fail(w, e)
 			return

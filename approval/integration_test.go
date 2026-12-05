@@ -57,7 +57,7 @@ func TestPostgresFlow(t *testing.T) {
 	if err = db.PingContext(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"001_approval.sql", "002_form_design.sql", "003_directory_and_node_forms.sql", "004_dingtalk_identity.sql"} {
+	for _, name := range []string{"001_approval.sql", "002_form_design.sql", "003_directory_and_node_forms.sql", "004_dingtalk_identity.sql", "005_template_permissions.sql"} {
 		migration, readErr := os.ReadFile(filepath.Join("..", "migrations", name))
 		if readErr != nil {
 			t.Fatal(readErr)
@@ -340,4 +340,26 @@ func TestPostgresFlow(t *testing.T) {
 	if err != nil || list.Total != 1 || list.Items[0].ApplicantName != "99" {
 		t.Fatalf("category list: %+v %v", list, err)
 	}
+	accessNode := []Node{{Step: 1, Name: "审批", Type: "OR", ApproverType: "USER", Targets: []json.RawMessage{raw("1")}, ConditionLogic: "AND"}}
+	roleTemplate, err := service.SaveTemplate(ctx, Template{Name: "角色发起", BizType: "ACCESS_TEST", IsActive: true, Nodes: accessNode, Permission: InitiationPermission{Mode: "RESTRICTED", RoleCodes: []string{"project_lead"}}})
+	if err != nil { t.Fatal(err) }
+	userTemplate, err := service.SaveTemplate(ctx, Template{Name: "指定用户发起", BizType: "ACCESS_TEST", Priority: 10, IsActive: true, Nodes: accessNode, Permission: InitiationPermission{Mode: "RESTRICTED", UserIDs: []int64{1001}}})
+	if err != nil { t.Fatal(err) }
+	for _, test := range []struct { principal Principal; wantID int64 }{
+		{Principal{ID: user.ID}, roleTemplate.ID}, {Principal{ID: 1001}, userTemplate.ID}, {Principal{ID: 1, Admin: true}, userTemplate.ID},
+	} {
+		matched, matchErr := service.Repo.MatchTemplateFor(ctx, db, "ACCESS_TEST", test.principal)
+		if matchErr != nil || matched.ID != test.wantID { t.Fatalf("permission match %+v: %+v %v", test.principal, matched, matchErr) }
+		visible, visibleErr := service.ListFormsFor(ctx, test.principal)
+		if visibleErr != nil { t.Fatal(visibleErr) }
+		found := false
+		for _, form := range visible { if form.BizType == "ACCESS_TEST" { found = form.TemplateID == test.wantID } }
+		if !found { t.Fatalf("wrong visible form for %+v: %+v", test.principal, visible) }
+	}
+	outsider := Principal{ID: 99}
+	if _, err := service.Repo.MatchTemplateFor(ctx, db, "ACCESS_TEST", outsider); !errors.Is(err, ErrForbidden) { t.Fatalf("outsider matched template: %v", err) }
+	if _, err := service.PreviewWithTemplateFor(ctx, outsider, "ACCESS_TEST", 0, map[string]any{}); !errors.Is(err, ErrForbidden) { t.Fatalf("outsider preview: %v", err) }
+	if _, err := service.StartAs(ctx, outsider, StartInput{BizType: "ACCESS_TEST", BizID: 303, Title: "未授权", FormData: map[string]any{}}); !errors.Is(err, ErrForbidden) { t.Fatalf("outsider start: %v", err) }
+	if _, err := service.StartAs(ctx, Principal{ID: 1, Admin: true}, StartInput{TemplateID: userTemplate.ID, BizType: "ACCESS_TEST", BizID: 304, Title: "管理员发起", FormData: map[string]any{}}); err != nil { t.Fatalf("admin start: %v", err) }
+	if _, err := service.SaveTemplate(ctx, Template{Name: "无效权限", BizType: "BAD_ACCESS", IsActive: true, Nodes: accessNode, Permission: InitiationPermission{Mode: "RESTRICTED", RoleCodes: []string{"no_such_role"}}}); !errors.Is(err, ErrInvalid) { t.Fatalf("missing role accepted: %v", err) }
 }

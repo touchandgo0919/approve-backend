@@ -26,7 +26,7 @@ services:
     environment:
       DATABASE_URL: postgres://approval:${APP_DB_PASSWORD}@postgres:5432/approval?sslmode=disable
       APP_AUTH_SECRET: ${APP_AUTH_SECRET:?APP_AUTH_SECRET is required}
-      APP_DEMO_PASSWORD_SHA256: ${APP_DEMO_PASSWORD_SHA256:?APP_DEMO_PASSWORD_SHA256 is required}
+      APP_DEMO_PASSWORD_SHA256: ${APP_DEMO_PASSWORD_SHA256:-}
       PUBLIC_BASE_URL: https://approve.zhaojianing.com
       LISTEN_ADDR: :8085
       APP_COOKIE_SECURE: "true"

@@ -4,7 +4,7 @@ Go + PostgreSQL 通用审批 API。基于线性步骤、节点条件跳过和发
 
 ## 启动
 
-在 PostgreSQL 依次执行 [`001_approval.sql`](migrations/001_approval.sql)、[`002_form_design.sql`](migrations/002_form_design.sql)、[`003_directory_and_node_forms.sql`](migrations/003_directory_and_node_forms.sql) 和 [`004_dingtalk_identity.sql`](migrations/004_dingtalk_identity.sql)，然后设置环境变量并启动。已有数据库只执行尚未应用的迁移：
+在 PostgreSQL 依次执行 [`001_approval.sql`](migrations/001_approval.sql)、[`002_form_design.sql`](migrations/002_form_design.sql)、[`003_directory_and_node_forms.sql`](migrations/003_directory_and_node_forms.sql)、[`004_dingtalk_identity.sql`](migrations/004_dingtalk_identity.sql) 和 [`005_template_permissions.sql`](migrations/005_template_permissions.sql)，然后设置环境变量并启动。已有数据库只执行尚未应用的迁移：
 
 ```sh
 export DATABASE_URL='postgres://user:password@localhost:5432/app?sslmode=disable'
@@ -27,19 +27,29 @@ go run ./cmd/server
 | `APP_DINGTALK_CORP_ID` | 允许登录的钉钉组织 ID；登录时强制校验 |
 | `APP_DINGTALK_REDIRECT_URI` | 在钉钉开发者后台登记的完整回调地址，例如 `https://approve.zhaojianing.com/dingtalk-callback.html` |
 
+`APP_DEMO_PASSWORD_SHA256` 可在首次独立部署时作为临时管理员引导：用至少 20 字符的随机密码生成 SHA-256 十六进制摘要，登录 ID 1 管理员，绑定已核实的钉钉身份；确认退出后钉钉可以重新登录，再移除摘要并重建 API。`deploy/compose.yml` 允许留空。历史 `003` 迁移预置演示管理员、审批人及角色，正式接入前需重命名管理员、停用并替换演示审批人和角色。不要把 `.env`、CMS 钉钉密钥或数据库备份提交到 Git。
+
 `APP_ROLES_JSON` 示例：`{"dept_manager":[{"id":1001,"name":"张主管"}]}`。现在可在 `approval_users`、`approval_roles` 和 `approval_user_roles` 中维护审批人及角色成员；数据库角色优先于静态映射。用户目录本身不提供账号密码；可用可选钉钉网页登录或免登快捷链接。生产系统可替换 `Authenticator`、`RoleResolver`，从已有身份服务读取。
 
 ## 钉钉网页登录
 
 1. 在[钉钉开发者后台](https://open.dingtalk.com/)创建应用，取得 Client ID、Client Secret 和目标组织 Corp ID。在应用的安全设置中登记重定向 URL `https://approve.zhaojianing.com/dingtalk-callback.html`，申请个人委托权限 `Contact.User.Read`。
 2. 执行 `004_dingtalk_identity.sql`，设置上述四个 `APP_DINGTALK_*` 环境变量并重启 API。四项必须同时设置；未设置时原有登录方式继续可用。
-3. 已登录的审批用户点页头“绑定钉钉”并完成钉钉授权，之后可以从登录页点“钉钉登录”。管理员也可在用户管理里填写已核实的钉钉 Union ID。一个 Union ID 只允许绑定一个本地用户；未绑定或停用的用户不能通过钉钉登录。
+3. 已登录的审批用户点页头“绑定钉钉”并完成钉钉授权，之后可以从登录页点“钉钉登录”。管理员也可在用户管理里填写已核实的钉钉 Union ID。一个 Union ID 只允许绑定一个本地用户；未绑定或停用的用户不能通过钉钉登录。CMS 和本模块的用户目录相互独立；复用应用凭证不会自动导入 CMS 用户或权限。
+
+如复用 EasyCRM 的钉钉应用，旧 `AppKey` 对应 `APP_DINGTALK_CLIENT_ID`，旧 `AppSecret` 对应 `APP_DINGTALK_CLIENT_SECRET`，`dingtalk.corp_id` 对应 `APP_DINGTALK_CORP_ID`。这三项在 CMS 的 `system_configs` 表中维护，应从当前运行环境安全读取，不应从历史 SQL 备份复制。审批的浏览器回调与 CMS 钉钉端内 JSAPI 免登是两种流程；仍须为审批域名登记重定向 URL 并授予用户委托权限。
+
+## 模板权限
+
+管理端“权限设计”控制**谁可发起**。`permission_config` 为 `{"mode":"ALL","user_ids":[],"role_codes":[]}` 或 `{"mode":"RESTRICTED","user_ids":[1001],"role_codes":["finance"]}`。指定用户与指定角色取并集，角色成员以发起时的当前目录为准；管理员始终可发起。相同业务类型先按优先级降序、ID 升序寻找当前用户有权使用的启用模板。表单列表、预览和发起提交均在服务端校验权限；停用的本地用户不能靠指定角色获得发起权限。历史模板在 `005` 迁移后默认对所有已登录用户可发起，以保持原有行为。
+
+模板配置接口仅管理员可用；审批单详情仅管理员、发起人及相关审批人可查看。快捷审批链接本身是 48 小时有效的待办凭证，持有者可访问对应摘要并处理，请按业务数据敏感性决定是否发送。
 
 前端的独立 [`dingtalk-login.html`](https://github.com/touchandgo0919/approve-frontend/blob/main/public/dingtalk-login.html) 发起跳转；钉钉返回 `dingtalk-callback.html?authCode=...&state=...` 后，页面立即清除地址栏参数并将授权码提交给同源 API。API 校验随机 `state`、10 分钟有效期和 Corp ID，服务端换取用户身份，按 Union ID 查本地用户并签发 8 小时登录 Cookie，最后返回发起前页面。Client Secret 和用户 Access Token 不进入 HTML；回调页面关闭 Nginx 访问日志。当前钉钉接口依据[钉钉浏览器授权流程](https://open-dingtalk.github.io/developerpedia/docs/develop/permission/token/browser/get_user_app_token_browser/)实现。
 
 ## 鉴权和快捷链接
 
-除 `GET /api/approval/quick/:token` 及携带 `action_token` 的同意/驳回外，接口要求 Bearer 身份。示例 `HMACAuth` 接受 HS256 JWT，包含数字字符串 `sub`、Unix 秒时间戳 `exp`；模板管理需要 `admin:true`。可替换 `Authenticator` 接入主系统现有 session/JWT。发起人 ID 由服务端登录态取得，不接受请求体指定。
+除 `GET /api/approval/quick/:token` 及携带 `action_token` 的同意/驳回外，接口要求登录身份，可使用 Bearer JWT 或同源 HttpOnly Cookie。示例 `HMACAuth` 接受 HS256 JWT，包含数字字符串 `sub`、Unix 秒时间戳 `exp`；模板管理需要 `admin:true`。可替换 `Authenticator` 接入主系统现有 session/JWT。发起人 ID 由服务端登录态取得，不接受请求体指定。
 
 每个待办使用密码学随机令牌。数据库 `action_token` 列仅保存 SHA-256 摘要；令牌有效期 48 小时，刷新后旧令牌立即失效，处理、跳过或撤回后令牌作废。生产环境必须使用 HTTPS。`form_data` 及已绑定附件可由链接持有者查看，配置表单时请考虑审批人的数据访问范围。
 
@@ -108,4 +118,4 @@ go vet ./...
 TEST_DATABASE_URL='postgres://user:password@localhost:5432/testdb?sslmode=disable' go test -run TestPostgresFlow -v ./approval
 ```
 
-集成测试使用独立 schema，测试结束后删除该 schema。覆盖四次 SQL 迁移、或签、会签、条件阈值、必填校验、附件上传与访问控制、表单快照、用户角色、钉钉身份唯一绑定、节点表单、分类列表、驳回、撤回和令牌刷新。
+集成测试使用独立 schema，测试结束后删除该 schema。覆盖五次 SQL 迁移、或签、会签、条件阈值、必填校验、附件上传与访问控制、表单快照、用户角色、模板发起权限、钉钉身份唯一绑定、节点表单、分类列表、驳回、撤回和令牌刷新。

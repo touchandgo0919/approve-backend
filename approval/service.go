@@ -96,18 +96,46 @@ func (s *Service) FormFor(ctx context.Context, biz string) (FormDefinition, erro
 	return FormDefinition{TemplateID: t.ID, Name: t.Name, BizType: t.BizType, Category: t.Category, Fields: fields}, nil
 }
 
+func (s *Service) FormForPrincipal(ctx context.Context, biz string, principal Principal) (FormDefinition, error) {
+	t, err := s.Repo.MatchTemplateFor(ctx, s.Repo.DB, biz, principal)
+	if err != nil {
+		return FormDefinition{}, dbError(err)
+	}
+	fields, err := s.fieldsForTemplate(ctx, t)
+	if err != nil {
+		return FormDefinition{}, err
+	}
+	return FormDefinition{TemplateID: t.ID, Name: t.Name, BizType: t.BizType, Category: t.Category, Fields: fields}, nil
+}
+
 func (s *Service) ListForms(ctx context.Context) ([]FormDefinition, error) {
+	return s.ListFormsFor(ctx, Principal{Admin: true})
+}
+
+func (s *Service) ListFormsFor(ctx context.Context, principal Principal) ([]FormDefinition, error) {
 	templates, err := s.Repo.ListActiveForms(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]FormDefinition, 0, len(templates))
+	seen := map[string]bool{}
 	for _, t := range templates {
+		if seen[t.BizType] {
+			continue
+		}
+		allowed, err := s.Repo.CanInitiate(ctx, s.Repo.DB, principal, t.Permission)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			continue
+		}
 		fields, err := s.fieldsForTemplate(ctx, t)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, FormDefinition{TemplateID: t.ID, Name: t.Name, BizType: t.BizType, Category: t.Category, Fields: fields})
+		seen[t.BizType] = true
 	}
 	return out, nil
 }
@@ -117,7 +145,11 @@ func (s *Service) Preview(ctx context.Context, biz string, form map[string]any) 
 }
 
 func (s *Service) PreviewWithTemplate(ctx context.Context, biz string, templateID int64, form map[string]any) ([]SnapshotNode, error) {
-	t, err := s.Repo.MatchTemplate(ctx, s.Repo.DB, biz)
+	return s.PreviewWithTemplateFor(ctx, Principal{Admin: true}, biz, templateID, form)
+}
+
+func (s *Service) PreviewWithTemplateFor(ctx context.Context, principal Principal, biz string, templateID int64, form map[string]any) ([]SnapshotNode, error) {
+	t, err := s.Repo.MatchTemplateFor(ctx, s.Repo.DB, biz, principal)
 	if err != nil {
 		return nil, dbError(err)
 	}
@@ -167,6 +199,9 @@ func (s *Service) SaveTemplate(ctx context.Context, t Template) (Template, error
 	if err := ValidateFormSchema(t.FormSchema); err != nil {
 		return t, err
 	}
+	if err := s.validateInitiationPermission(ctx, &t.Permission); err != nil {
+		return t, err
+	}
 	fields, err := s.fieldsForTemplate(ctx, t)
 	if err != nil {
 		return t, err
@@ -186,6 +221,11 @@ type StartInput struct {
 }
 
 func (s *Service) Start(ctx context.Context, userID int64, in StartInput) (Instance, error) {
+	return s.StartAs(ctx, Principal{ID: userID}, in)
+}
+
+func (s *Service) StartAs(ctx context.Context, principal Principal, in StartInput) (Instance, error) {
+	userID := principal.ID
 	if userID <= 0 || in.BizID <= 0 || strings.TrimSpace(in.Title) == "" || len([]rune(in.Title)) > 200 || in.FormData == nil {
 		return Instance{}, ErrInvalid
 	}
@@ -194,7 +234,7 @@ func (s *Service) Start(ctx context.Context, userID int64, in StartInput) (Insta
 		return Instance{}, err
 	}
 	defer tx.Rollback()
-	t, err := s.Repo.MatchTemplate(ctx, tx, in.BizType)
+	t, err := s.Repo.MatchTemplateFor(ctx, tx, in.BizType, principal)
 	if err != nil {
 		return Instance{}, dbError(err)
 	}
